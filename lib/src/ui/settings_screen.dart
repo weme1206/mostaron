@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import 'usage_help_screen.dart';
 import 'theme.dart';
 import '../utils/colors.dart';
 import '../utils/file_adopt.dart';
+import '../utils/real_time.dart';
 import 'widgets/color_picker.dart';
 import 'widgets/avatars.dart';
 import 'avatar_crop_screen.dart';
@@ -537,6 +539,23 @@ class _ChatSettingsSection extends StatefulWidget {
 }
 
 class _ChatSettingsSectionState extends State<_ChatSettingsSection> {
+  Timer? _clock;
+
+  @override
+  void initState() {
+    super.initState();
+    // 「角色感知现实时间」的预览要跟着真实时钟走，否则设置页开着会一直显示旧时间
+    _clock = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _clock?.cancel();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>().settings;
@@ -572,7 +591,14 @@ class _ChatSettingsSectionState extends State<_ChatSettingsSection> {
             ),
             SwitchListTile(
               dense: true,
-              title: const Text('感应现实(自动记录日期时间)'),
+              title: const Text('角色感知现实时间'),
+              subtitle: Text(
+                s.realSense
+                    ? '角色知道设备本地的年月日、星期和具体时间\n'
+                        '当前：${previewCn(DateTime.now())}'
+                    : '开启后角色能感觉到真实世界的时钟（不是剧情内的时间）',
+              ),
+              isThreeLine: s.realSense,
               value: s.realSense,
               onChanged: (v) => context.read<AppState>().updateSettings(s.copyWith(realSense: v)),
             ),

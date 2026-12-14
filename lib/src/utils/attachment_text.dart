@@ -52,3 +52,17 @@ String contentForModel(ChatMessage m) {
   }
   return text;
 }
+
+/// 主页卡片 / 列表用的「最新一条消息」预览。
+///
+/// 消息正文里的附件是 `［图片：/data/user/0/...jpg］` 这种带完整路径的标记，
+/// 直接显示在卡片上会漏出一长串内部路径。这里换成 [图片] / [文件] 并压平换行。
+String previewOfContent(String content) {
+  var t = content.replaceAllMapped(
+    RegExp(r'［(图片|文件)：[^］]*］'),
+    (m) => m.group(1) == '图片' ? '[图片]' : '[文件]',
+  );
+  t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (t.length > 80) t = '${t.substring(0, 80)}…';
+  return t;
+}

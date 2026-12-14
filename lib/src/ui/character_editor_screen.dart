@@ -50,7 +50,8 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
   int _charAutoEvery = 6;
   bool _charMemAutoPrune = true;
   bool _charMemEnabled = true;
-  bool _charRealSense = true;
+  bool? _charRealSense;
+  final _changedSettings = <String, dynamic>{};
   String _avatar = '';
   String _providerId = '';
   String _replyStyle = 'default';
@@ -101,7 +102,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
     _charAutoEvery = cs['auto_memory_every'] is int ? cs['auto_memory_every'] as int : s.autoMemoryEvery;
     _charMemAutoPrune = cs['memory_auto_prune'] is bool ? cs['memory_auto_prune'] as bool : s.memoryAutoPrune;
     _charMemEnabled = cs['memory_enabled'] is bool ? cs['memory_enabled'] as bool : s.memoryEnabled;
-    _charRealSense = cs['real_sense'] is bool ? cs['real_sense'] as bool : s.realSense;
+    _charRealSense = cs['real_sense'] is bool ? cs['real_sense'] as bool : null;
   }
 
   @override
@@ -246,13 +247,10 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
       replyStyle: _replyStyle,
       worldbookIds: _worldbookIds,
       settings: {
-        'context_turns': _charCtx,
-        'memory_limit': _charMemLimit,
-        'auto_memory_every': _charAutoEvery,
-        'memory_auto_prune': _charMemAutoPrune,
-        'memory_enabled': _charMemEnabled,
+        ...?widget.character?.settings,
+        ..._changedSettings,
         'real_sense': _charRealSense,
-      },
+      }..removeWhere((key, value) => key == 'real_sense' && value == null),
       userName: _uname.text.trim(),
       userGender: _ugender.text.trim(),
       userRelation: _urelation.text.trim(),
@@ -479,7 +477,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                         min: 4,
                         max: 60,
                         divisions: 56,
-                        onChanged: (v) => setState(() => _charCtx = v.round()),
+                        onChanged: (v) => setState(() => _changedSettings['context_turns'] = _charCtx = v.round()),
                       ),
                     ),
                     Text('$_charCtx'),
@@ -489,19 +487,35 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                   dense: true,
                   title: const Text('记忆注入 (AGENTS.md)'),
                   value: _charMemEnabled,
-                  onChanged: (v) => setState(() => _charMemEnabled = v),
+                  onChanged: (v) => setState(() => _changedSettings['memory_enabled'] = _charMemEnabled = v),
                 ),
-                SwitchListTile(
+                ListTile(
                   dense: true,
-                  title: const Text('感应现实(知道现实日期时间)'),
-                  value: _charRealSense,
-                  onChanged: (v) => setState(() => _charRealSense = v),
+                  title: const Text('感知现实时间'),
+                  subtitle: Text(switch (_charRealSense) {
+                    true => '始终开启',
+                    false => '始终关闭',
+                    null => '跟随主设置（${state.settings.realSense ? '开启' : '关闭'}）',
+                  }),
+                  trailing: PopupMenuButton<String>(
+                    tooltip: '设置角色的现实时间感知',
+                    onSelected: (v) => setState(() => _charRealSense = switch (v) {
+                      'on' => true,
+                      'off' => false,
+                      _ => null,
+                    }),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'inherit', child: Text('跟随主设置')),
+                      PopupMenuItem(value: 'on', child: Text('始终开启')),
+                      PopupMenuItem(value: 'off', child: Text('始终关闭')),
+                    ],
+                  ),
                 ),
                 SwitchListTile(
                   dense: true,
                   title: const Text('记忆达上限自动删除'),
                   value: _charMemAutoPrune,
-                  onChanged: (v) => setState(() => _charMemAutoPrune = v),
+                  onChanged: (v) => setState(() => _changedSettings['memory_auto_prune'] = _charMemAutoPrune = v),
                 ),
                 if (_charMemAutoPrune)
                   Row(
@@ -513,7 +527,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                           min: 50,
                           max: 2000,
                           divisions: 39,
-                          onChanged: (v) => setState(() => _charMemLimit = v.round()),
+                          onChanged: (v) => setState(() => _changedSettings['memory_limit'] = _charMemLimit = v.round()),
                         ),
                       ),
                       Text('$_charMemLimit'),
@@ -529,7 +543,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                           min: 2,
                           max: 20,
                           divisions: 18,
-                          onChanged: (v) => setState(() => _charAutoEvery = v.round()),
+                          onChanged: (v) => setState(() => _changedSettings['auto_memory_every'] = _charAutoEvery = v.round()),
                         ),
                       ),
                       Text('$_charAutoEvery条'),

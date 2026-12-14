@@ -2,7 +2,7 @@ name: mostaron
 description: "mostaron - AI 瑙掕壊鎵紨鑱婂ぉ"
 publish_to: 'none'
 
-version: 1.6.1+49
+version: 1.6.3+53
 
 environment:
   sdk: ^3.13.2
@@ -24,6 +24,7 @@ dependencies:
   scrollable_positioned_list: ^0.3.8
   gal: ^2.3.0
   image: ^4.2.0
+  sqflite_common_ffi: ^2.4.5
 
 dev_dependencies:
   flutter_test:

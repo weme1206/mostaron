@@ -18,7 +18,11 @@ class ChatResult {
 }
 
 class ApiClient {
-  final http.Client _client = http.Client();
+  ApiClient({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
+  void close() => _client.close();
 
   static String buildEndpoint(String baseUrl) {
     var s = baseUrl.trim();
@@ -91,6 +95,7 @@ class ApiClient {
     required List<Map<String, dynamic>> messages,
     double temperature = 0.8,
     int? maxTokens,
+    bool requireCompletion = false,
   }) async* {
     final endpoint = buildEndpoint(baseUrl);
     final body = <String, dynamic>{
@@ -116,19 +121,28 @@ class ApiClient {
         throw ApiException('HTTP ${resp.statusCode}: ${_short(errText)}');
       }
 
+      var completed = false;
       final lines = resp.stream.transform(utf8.decoder).transform(const LineSplitter());
       await for (final line in lines) {
         if (!line.startsWith('data:')) continue;
         final payload = line.substring(5).trim();
-        if (payload.isEmpty || payload == '[DONE]') {
-          if (payload == '[DONE]') break;
-          continue;
+        if (payload.isEmpty) continue;
+        if (payload == '[DONE]') {
+          completed = true;
+          break;
         }
         try {
           final data = jsonDecode(payload) as Map<String, dynamic>;
+          final error = data['error'];
+          if (error != null) {
+            throw ApiException(_short(error is Map ? '${error['message'] ?? error}' : '$error'));
+          }
           final choices = data['choices'];
           if (choices is List && choices.isNotEmpty) {
-            final delta = (choices[0] as Map<String, dynamic>)['delta'];
+            final choice = choices[0] as Map<String, dynamic>;
+            final finish = choice['finish_reason'];
+            if (finish is String && finish.isNotEmpty) completed = true;
+            final delta = choice['delta'];
             if (delta is Map<String, dynamic>) {
               final content = delta['content'];
               // 兼容两种字段名：DeepSeek 官方用 reasoning_content，
@@ -145,10 +159,13 @@ class ApiClient {
               }
             }
           }
+        } on ApiException {
+          rethrow;
         } catch (_) {
           // 忽略无法解析的 data 行
         }
       }
+      if (requireCompletion && !completed) throw ApiException('连接提前结束，模型没有确认回复已完成');
     } on ApiException {
       rethrow;
     } catch (e) {
@@ -184,6 +201,7 @@ class ApiClient {
     required List<Map<String, dynamic>> messages,
     double temperature = 0.8,
     int? maxTokens,
+    bool useReasoningFallback = true,
   }) async {
     final endpoint = buildEndpoint(baseUrl);
     final body = <String, dynamic>{
@@ -198,8 +216,12 @@ class ApiClient {
         ..headers['Content-Type'] = 'application/json'
         ..headers['Authorization'] = 'Bearer $apiKey'
         ..body = jsonEncode(body);
-      final resp = await _client.send(req);
-      final text = await resp.stream.bytesToString();
+      final resp = await _client
+          .send(req)
+          .timeout(const Duration(seconds: 60), onTimeout: () => throw ApiException('请求超时（60 秒无响应）'));
+      final text = await resp.stream
+          .bytesToString()
+          .timeout(const Duration(seconds: 120), onTimeout: () => throw ApiException('响应超时（120 秒未收完）'));
       if (resp.statusCode != 200) {
         throw ApiException('HTTP ${resp.statusCode}: ${_short(text)}');
       }
@@ -216,6 +238,7 @@ class ApiClient {
           // deepseek-flash 是思考型模型：token 被思考吃光时 content 为空，
           // 这时把 reasoning_content 里最后一段当正文兜底
           if (reasoning.trim().isNotEmpty) {
+            if (!useReasoningFallback) return ChatResult('', reasoning);
             final lines = reasoning
                 .trim()
                 .split('\n')

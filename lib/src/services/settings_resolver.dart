@@ -71,3 +71,12 @@ EffectiveSettings resolveGroup(AppSettings main, ChatGroup g) {
   if (g.userBackground.isNotEmpty) r.userBackground = g.userBackground;
   return r;
 }
+
+/// 群聊身份和上下文由群决定；时间可被角色覆盖，记忆可被角色单独关闭。
+EffectiveSettings resolveGroupMember(AppSettings main, ChatGroup g, Character c) {
+  final r = resolveGroup(main, g);
+  final s = c.settings;
+  if (s['real_sense'] is bool) r.realSense = s['real_sense'] as bool;
+  if (s['memory_enabled'] == false) r.memoryEnabled = false;
+  return r;
+}

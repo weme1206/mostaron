@@ -3,17 +3,23 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 /// 读取图片文件的宽高（失败返回 null）。
-/// 用 1024 宽度解码：宽高比与原图一致，但不会把 4000×3000 的整张图解码进内存。
+///
+/// 只解析文件头拿**原始**尺寸。原来用 `instantiateImageCodec(targetWidth: 1024)`
+/// 解码再读宽高，拿到的是缩放后的尺寸（4000×3000 的照片会变成 1024×768），
+/// 这个数字会写进消息附件、还会告诉模型「图片是 1024×768」，等于给了错的信息。
 Future<(int, int)?> imageSizeOf(String path) async {
   try {
     final bytes = await File(path).readAsBytes();
     if (bytes.isEmpty) return null;
-    final codec = await ui.instantiateImageCodec(bytes, targetWidth: 1024);
-    final frame = await codec.getNextFrame();
-    final img = frame.image;
-    final size = (img.width, img.height);
-    img.dispose();
-    return size;
+    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    try {
+      final desc = await ui.ImageDescriptor.encoded(buffer);
+      final size = (desc.width, desc.height);
+      desc.dispose();
+      return size;
+    } finally {
+      buffer.dispose();
+    }
   } catch (_) {
     return null;
   }

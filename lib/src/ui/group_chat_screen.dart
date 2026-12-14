@@ -17,6 +17,7 @@ import '../utils/attachment_text.dart';
 import '../utils/image_utils.dart';
 import '../state/app_state.dart';
 import 'widgets/avatars.dart';
+import 'widgets/enter_to_send.dart';
 import 'widgets/message_bubble.dart';
 import 'widgets/thinking_toggle.dart';
 import 'group_create_screen.dart';
@@ -151,7 +152,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         if (c != null) members[mid] = c;
       }
     }
-    final total = g == null ? 0 : await state.countMessagesForGroup(g.id);
+    var total = g == null ? 0 : await state.countMessagesForGroup(g.id);
     // 单页大小 = max(30, 上下文轮数)
     final eff0 = g == null
         ? resolveSettings(state.settings)
@@ -164,16 +165,26 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     if (g != null && widget.initialSearchTargetId != null) {
       // 用数据库按同一排序重算索引，避免排序差异导致偏移
       targetIdx = await state.indexOfMessageForGroup(g.id, widget.initialSearchTargetId!);
+    }
+    if (targetIdx != null && targetIdx < total) {
       start = (targetIdx - _searchBefore).clamp(0, total);
       limit = (targetIdx + _searchAfter + 1 - start).clamp(1, total - start);
       _pagingSuppressUntil = DateTime.now().millisecondsSinceEpoch + 900;
     } else {
+      targetIdx = null;
       limit = total < _pageSize ? total : _pageSize;
       start = total - limit;
     }
-    final msgs = (g == null || total == 0)
+    var msgs = (g == null || total == 0)
         ? <ChatMessage>[]
         : await state.messageSliceForGroup(g.id, start, limit);
+    final localTarget = targetIdx == null ? -1 : msgs.indexWhere((m) => m.id == widget.initialSearchTargetId);
+    if (g != null && targetIdx != null && localTarget < 0) {
+      total = await state.countMessagesForGroup(g.id);
+      limit = total < _pageSize ? total : _pageSize;
+      start = total - limit;
+      msgs = limit == 0 ? <ChatMessage>[] : await state.messageSliceForGroup(g.id, start, limit);
+    }
 
     if (!mounted) return;
     setState(() {
@@ -182,13 +193,11 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       _messages = msgs.reversed.toList(); // 最新在前
       _total = total;
       _windowStart = start;
-      _searchReturnIndex =
-          targetIdx == null || msgs.isEmpty ? -1 : (start + msgs.length - 1 - targetIdx);
-      // 非查找进入直接可见；查找进入先隐藏，等定位完成再显示
-      _positioned = targetIdx == null;
+      _searchReturnIndex = localTarget < 0 ? -1 : msgs.length - 1 - localTarget;
+      _positioned = localTarget < 0;
       _loading = false;
     });
-    if (targetIdx != null) {
+    if (localTarget >= 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scrollToIndex(_searchReturnIndex);
       });
@@ -297,8 +306,11 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
   ProviderConfig? _providerFor(Character c, AppState state) {
     final g = _group;
-    if (g != null && g.providerId != null && g.providerId!.isNotEmpty) {
-      return state.getProviderById(g.providerId);
+    if (g != null && g.providerId?.isNotEmpty == true) {
+      for (final provider in state.providers) {
+        if (provider.id == g.providerId) return provider;
+      }
+      return null; // 不把群内容悄悄发往其他接口。
     }
     return state.getProviderById(c.providerId);
   }
@@ -307,6 +319,26 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     final g = _group;
     if (g != null && g.model?.isNotEmpty == true) return g.model!;
     if (c.model?.isNotEmpty == true) return c.model!;
+    return p.model;
+  }
+
+  /// 群聊自己的接口（未单独指定时回落到默认接口）。
+  /// "生成我的回复 / 润色 / 自动记忆"这类不属于某个角色的调用都应走这里，
+  /// 否则群聊单独换了接口后，这些功能还在用默认接口 + 默认模型，容易 404。
+  ProviderConfig? _groupProvider(AppState state) {
+    final g = _group;
+    if (g != null && g.providerId?.isNotEmpty == true) {
+      for (final provider in state.providers) {
+        if (provider.id == g.providerId) return provider;
+      }
+      return null; // 不把群内容悄悄发往其他接口。
+    }
+    return state.getProviderById(null);
+  }
+
+  String _groupModel(ProviderConfig p) {
+    final g = _group;
+    if (g != null && g.model?.isNotEmpty == true) return g.model!;
     return p.model;
   }
   EffectiveSettings get _eff => _group == null
@@ -323,7 +355,21 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     return sb.toString();
   }
 
+  bool _sending = false;
+
   Future<void> _send() async {
+    if (_sending || _generating || _inputRewriting) return;
+    _sending = true;
+    try {
+      await _sendOnce();
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('发送失败：$e')));
+    } finally {
+      _sending = false;
+    }
+  }
+
+  Future<void> _sendOnce() async {
     final text = _input.text.trim();
     if ((text.isEmpty && _attachments.isEmpty) || _streaming) return;
     final state = context.read<AppState>();
@@ -361,7 +407,9 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       attachments: atts,
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
+    if (!mounted) return;
     await state.insertMessage(userMsg);
+    if (!mounted) return;
     setState(() {
       _messages.insert(0, userMsg); // 最新在前
       _total += 1;
@@ -504,7 +552,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   /// 一次调用决定本群这一轮由谁开口，返回角色 id 集合。
   Future<Set<String>> _decideReplies(
       AppState state, ChatGroup g, List<Character> members) async {
-    final provider = _providerFor(members.first, state);
+    final provider = _groupProvider(state);
     if (provider == null) return <String>{};
     final last = _latestUserContent;
     final names = members.map((m) => m.name).join('、');
@@ -512,7 +560,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       final r = (await ApiClient().completeChat(
         baseUrl: provider.baseUrl,
         apiKey: provider.apiKey,
-        model: provider.model,
+        model: g.model?.isNotEmpty == true ? g.model! : provider.model,
         messages: [
           {
             'role': 'system',
@@ -608,10 +656,11 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         ],
       ),
     );
-    if (ok == true) {
+    if (ok == true && mounted) {
       final state = context.read<AppState>();
       final nc = ctrl.text.trim();
       await state.updateMessageContent(m.id, nc);
+      if (!mounted) return;
       setState(() {
         final idx = _messages.indexWhere((x) => x.id == m.id);
         if (idx >= 0) _messages[idx] = _messages[idx].copyWith(content: nc);
@@ -645,7 +694,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     }
     if (last == null || !_members.containsKey(last.senderCharacterId)) return;
     final character = _members[last.senderCharacterId]!;
-    final histories = _messages.where((m) => m.role != 'system').toList().reversed.toList();
+    final histories = PromptBuilder.conversationHistory(_messages);
     final gwb = g.worldbookIds.isEmpty
         ? <WorldbookEntry>[]
         : (await state.worldbookFor(null)).where((e) => g.worldbookIds.contains(e.id)).toList();
@@ -655,7 +704,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     final groupMems = groupWhole ? await state.memoriesFor(memOwner) : <MemoryItem>[];
     final payload = PromptBuilder.buildGroupMessages(
       character: character,
-      eff: _eff,
+      // 群聊里每个角色各用各的「感应现实」开关（主设置 / 角色独立设置）
+      eff: resolveGroupMember(state.settings, g, character),
       worldbook: gwb,
       memories: charMems,
       groupMemories: groupMems,
@@ -693,20 +743,27 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     final seq = ++_streamSeq;
     try {
       try {
-        await for (final delta in ApiClient().streamChat(
-          baseUrl: provider.baseUrl,
-          apiKey: provider.apiKey,
-          model: _replyModelFor(character, provider),
-          messages: payload,
-          temperature: 0.9,
-        )) {
+        await for (final delta in ApiClient()
+            .streamChat(
+              baseUrl: provider.baseUrl,
+              apiKey: provider.apiKey,
+              model: _replyModelFor(character, provider),
+              messages: payload,
+              temperature: 0.9,
+            )
+            // 续写原来没有超时，服务端半路不回包会一直转圈
+            .timeout(const Duration(seconds: 60), onTimeout: (sink) {
+          sink.addError(ApiException('响应超时（60 秒没有新内容）'));
+          sink.close();
+        })) {
           if (!mounted) return;
           if (delta.content.isNotEmpty) setState(() => _streamText += delta.content);
           if (delta.reasoning.isNotEmpty) setState(() => _streamReasoning += delta.reasoning);
         }
       } on ApiException catch (e) {
-        if (mounted) setState(() => _streamText += '\n[错误] ${e.message}');
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('续写失败：${e.message}')));
       }
+      if (!mounted || (_streamText.trim().isEmpty && _streamReasoning.trim().isEmpty)) return;
       final asst = ChatMessage(
         id: id,
         groupId: g.id,
@@ -753,24 +810,20 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     if (g == null || m.senderCharacterId == null) return;
     final character = _members[m.senderCharacterId];
     if (character == null) return;
-    await state.deleteMessage(m.id);
-    setState(() {
-      _messages.removeWhere((x) => x.id == m.id);
-      if (_total > 0) _total -= 1;
-    });
-    await _streamReply(state, g, character, character.id);
+    await _streamReply(state, g, character, character.id, replacing: m);
   }
 
   Future<void> _generateMyReply() async {
     final state = context.read<AppState>();
     final g = _group;
     if (g == null) return;
-    final provider = state.getProviderById(null);
+    final provider = _groupProvider(state);
     if (provider == null) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先配置接口')));
       return;
     }
     final eff = _eff;
+    final originalDraft = _input.text;
     final payload = <Map<String, String>>[
       {
         'role': 'system',
@@ -778,26 +831,29 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
             '请以玩家的身份说下一句，直接输出内容，不要解释或引号。'
       },
     ];
-    for (final m in _messages) {
+    // _messages 是"最新在前"，发给模型必须按时间正序；
+    // 原来直接正序遍历 = 把最新一句当成最早一句发出去，生成的回复经常接不上。
+    final history = _messages
+        .where((m) => m.role == 'user' || m.role == 'assistant')
+        .toList()
+        .reversed;
+    for (final m in history) {
       payload.add({
         'role': m.role == 'user' ? 'user' : 'assistant',
         'content': contentForModel(m),
       });
     }
     try {
-      setState(() {
-        _input.clear();
-        _generating = true;
-      });
+      setState(() => _generating = true);
       final text = (await ApiClient().completeChat(
         baseUrl: provider.baseUrl,
         apiKey: provider.apiKey,
-        model: provider.model,
+        model: _groupModel(provider),
         messages: payload,
       )).trim();
       if (mounted) {
         setState(() {
-          _input.text = text;
+          if (text.isNotEmpty && _input.text == originalDraft) _input.text = text;
           _generating = false;
         });
       }
@@ -812,7 +868,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   /// 润色一句话，用于输入框的 AI 改写按钮（用群聊默认接口）。
   Future<String> _rewriteText(String text) async {
     final state = context.read<AppState>();
-    final provider = state.getProviderById(null);
+    final provider = _groupProvider(state);
     if (provider == null) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先配置接口')));
       return text;
@@ -820,7 +876,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     final result = await ApiClient().completeChat(
       baseUrl: provider.baseUrl,
       apiKey: provider.apiKey,
-      model: provider.model,
+      model: _groupModel(provider),
       messages: [
         {'role': 'system', 'content': '把下面这句话润色成更自然的角色扮演输入，保留原意，直接输出。'},
         {'role': 'user', 'content': text},
@@ -831,20 +887,17 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
   Future<void> _rewriteUser(ChatMessage m) async {
     final state = context.read<AppState>();
-    final provider = state.getProviderById(null);
+    final provider = _groupProvider(state);
     if (provider == null) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先配置接口')));
       return;
     }
     try {
-      setState(() {
-        _input.clear();
-        _generating = true;
-      });
+      setState(() => _generating = true);
       final text = (await ApiClient().completeChat(
         baseUrl: provider.baseUrl,
         apiKey: provider.apiKey,
-        model: provider.model,
+        model: _groupModel(provider),
         messages: [
           {'role': 'system', 'content': '把下面这句话润色成更自然的角色扮演输入，保留原意，直接输出。'},
           {'role': 'user', 'content': m.content},
@@ -908,88 +961,76 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     );
   }
 
-  Future<void> _streamReply(AppState state, ChatGroup g, Character character, String senderCharId) async {
-    if (_streaming) return;
+  Future<void> _streamReply(AppState state, ChatGroup g, Character character, String senderCharId,
+      {ChatMessage? replacing}) async {
+    if (_streaming || !mounted) return;
     final provider = _providerFor(character, state);
     if (provider == null) {
-      final note = ChatMessage(
-        id: DateTime.now().microsecondsSinceEpoch.toString(),
-        groupId: g.id,
-        role: 'assistant',
-        senderCharacterId: senderCharId,
-        content: '（$character.name 未配置接口）',
-        createdAt: DateTime.now().millisecondsSinceEpoch,
-      );
-      await state.insertMessage(note);
-      // 同步到本地列表，否则提示只进了数据库、界面要重进群才看得到
-      if (mounted) {
-        setState(() {
-          _messages.insert(0, note);
-          _total += 1;
-        });
-      }
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('请检查 ${character.name} 的接口设置')));
       return;
     }
-    final histories = _messages.where((m) => m.role != 'system').toList().reversed.toList();
-    final gwb = g.worldbookIds.isEmpty
-        ? <WorldbookEntry>[]
-        : (await state.worldbookFor(null)).where((e) => g.worldbookIds.contains(e.id)).toList();
-    // 记忆模式：whole=群整体；separate/synced=按角色独立
-    final memOwner = state.groupMemoryOwner(g, character);
-    final bool groupWhole = g.memoryMode == 'whole';
-    final charMems = groupWhole ? <MemoryItem>[] : await state.memoriesFor(memOwner);
-    final groupMems = groupWhole ? await state.memoriesFor(memOwner) : <MemoryItem>[];
-    final payload = PromptBuilder.buildGroupMessages(
-      character: character,
-      eff: _eff,
-      worldbook: gwb,
-      memories: charMems,
-      groupMemories: groupMems,
-      history: histories,
-      groupNames: _members.values.map((m) => m.name).toList(),
-      replyStyle: g.replyStyle,
-      extraPrompt: state.settings.systemPromptExtra,
-    );
-
-    // 最后一条用户消息：图片直接发给多模态模型 / 读取文本文件内容
-    final lastUserIdx = payload.lastIndexWhere((e) => e['role'] == 'user');
-    var usedRich = false;
-    var textOnly = '';
-    if (lastUserIdx >= 0) {
-      final users = histories.where((m) => m.role == 'user').toList();
-      if (users.isNotEmpty && users.last.attachments.isNotEmpty) {
-        textOnly = contentForModel(users.last);
-        final rich = await buildUserContent(users.last, vision: true)
-            .timeout(const Duration(seconds: 25), onTimeout: () => null);
-        if (rich != null) {
-          payload[lastUserIdx] = {'role': 'user', 'content': rich};
-          usedRich = rich is List;
-        }
-      }
-    }
-
-    final id = DateTime.now().microsecondsSinceEpoch.toString();
     setState(() {
       _streaming = true;
       _streamSender = character.name;
       _streamText = '';
       _streamReasoning = '';
     });
-    _jumpToBottom();
-
     final seq = ++_streamSeq;
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
     try {
+      final histories = PromptBuilder.conversationHistory(_messages, beforeId: replacing?.id);
+      final gwb = g.worldbookIds.isEmpty
+          ? <WorldbookEntry>[]
+          : (await state.worldbookFor(null)).where((e) => g.worldbookIds.contains(e.id)).toList();
+      // 记忆模式：whole=群整体；separate/synced=按角色独立
+      final memOwner = state.groupMemoryOwner(g, character);
+      final groupWhole = g.memoryMode == 'whole';
+      final eff = resolveGroupMember(state.settings, g, character);
+      final memories = eff.memoryEnabled ? await state.memoriesFor(memOwner) : <MemoryItem>[];
+      final payload = PromptBuilder.buildGroupMessages(
+        character: character,
+        eff: eff,
+        worldbook: gwb,
+        memories: groupWhole ? const [] : memories,
+        groupMemories: groupWhole ? memories : const [],
+        history: histories,
+        groupNames: _members.values.map((m) => m.name).toList(),
+        replyStyle: g.replyStyle,
+        extraPrompt: state.settings.systemPromptExtra,
+      );
+
+      // 最后一条用户消息：图片直接发给多模态模型 / 读取文本文件内容
+      final lastUserIdx = payload.lastIndexWhere((e) => e['role'] == 'user');
+      var usedRich = false;
+      var textOnly = '';
+      if (lastUserIdx >= 0) {
+        final users = histories.where((m) => m.role == 'user').toList();
+        if (users.isNotEmpty && users.last.attachments.isNotEmpty) {
+          textOnly = contentForModel(users.last);
+          final rich = await buildUserContent(users.last, vision: true)
+              .timeout(const Duration(seconds: 25), onTimeout: () => null);
+          if (rich != null) {
+            payload[lastUserIdx] = {'role': 'user', 'content': rich};
+            usedRich = rich is List;
+          }
+        }
+      }
+
+      if (!mounted) return;
+      _jumpToBottom();
+
       Future<String?> run({bool stream = true}) async {
+        final api = ApiClient();
         try {
           if (stream) {
-            await for (final delta in ApiClient()
-                .streamChat(
+            await for (final delta in api.streamChat(
                   baseUrl: provider.baseUrl,
                   apiKey: provider.apiKey,
                   model: _replyModelFor(character, provider),
                   messages: payload,
                   temperature: 0.9,
                   maxTokens: usedRich ? 4096 : null,
+                  requireCompletion: replacing != null,
                 )
                 .timeout(Duration(seconds: usedRich ? 25 : 60))) {
               if (!mounted) return null;
@@ -999,14 +1040,14 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
             return null;
           }
           // 非流式兜底：正文与思考一起取回
-          final r = await ApiClient()
-              .completeChatFull(
+          final r = await api.completeChatFull(
                 baseUrl: provider.baseUrl,
                 apiKey: provider.apiKey,
                 model: _replyModelFor(character, provider),
                 messages: payload,
                 temperature: 0.9,
                 maxTokens: 4096,
+                useReasoningFallback: false,
               )
               .timeout(const Duration(seconds: 90));
           if (!mounted) return null;
@@ -1017,6 +1058,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
           return null;
         } catch (e) {
           return e is ApiException ? e.message : e.toString();
+        } finally {
+          api.close();
         }
       }
 
@@ -1037,11 +1080,33 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         setState(() {});
         errText = await run();
       }
-      if (errText != null && mounted) {
-        setState(() => _streamText += '\n[错误] $errText');
+      if (!mounted) return;
+      if (errText != null) {
+        final prefix = replacing == null ? '生成失败' : '未替换原回复';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$prefix：$errText')));
+        if (replacing != null) return;
       }
-
+      final reasoning = _streamReasoning.trim();
       final finalText = _streamText.trim();
+      if (replacing != null) {
+        if (finalText.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('模型没有返回正文，已保留原回复')));
+          return;
+        }
+        final replaced = await state.replaceAssistantReply(replacing, finalText, reasoning);
+        if (!mounted) return;
+        if (replaced) {
+          setState(() => _messages = _messages.map((m) => m.id == replacing.id
+              ? m.copyWith(content: finalText, reasoning: reasoning) : m).toList());
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('原回复已变动，未替换')));
+        }
+        return;
+      }
+      if (finalText.isEmpty && reasoning.isEmpty) {
+        if (errText == null) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('模型没有返回内容')));
+        return;
+      }
       final asst = ChatMessage(
         id: id,
         groupId: g.id,
@@ -1077,9 +1142,9 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   }
 
   Future<void> _autoMemory(AppState state, ChatGroup g) async {
-    final provider = state.getProviderById(null);
+    final provider = _groupProvider(state);
     if (provider == null) return;
-    final history = _messages.where((m) => m.role != 'system').toList().reversed.toList();
+    final history = PromptBuilder.conversationHistory(_messages);
     if (history.isEmpty) return;
     final tail = history.length > 8 ? history.sublist(history.length - 8) : history;
     // 整理成一段文本，避免模型把它当成对话续写
@@ -1097,7 +1162,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         final t = (await ApiClient().completeChat(
           baseUrl: provider.baseUrl,
           apiKey: provider.apiKey,
-          model: provider.model,
+          model: _groupModel(provider),
           messages: MemoryHelper.buildMessages(transcript),
           temperature: 0.3,
         )).trim();
@@ -1110,8 +1175,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         }
         return;
       }
-      // 角色独立记忆：每个角色从自己的视角记录（separate / synced）
-      final members = _members.values.toList();
+      // 独立记忆只为未关闭记忆的角色生成。
+      final members = _members.values.where((m) => resolveGroupMember(state.settings, g, m).memoryEnabled).toList();
       if (members.isEmpty) return;
       final names = members.map((m) => m.name).join('、');
       final prompt = '你是记忆整理助手。下面是群聊记录。请分别以每个角色的**第一人称视角**'
@@ -1123,7 +1188,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       final raw = (await ApiClient().completeChat(
         baseUrl: provider.baseUrl,
         apiKey: provider.apiKey,
-        model: provider.model,
+        model: _groupModel(provider),
         messages: [
           {'role': 'user', 'content': prompt},
         ],
@@ -1149,7 +1214,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
             final one = (await ApiClient().completeChat(
               baseUrl: provider.baseUrl,
               apiKey: provider.apiKey,
-              model: provider.model,
+              model: _groupModel(provider),
               messages: [
                 {
                   'role': 'user',
@@ -1839,27 +1904,32 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                   const SizedBox(height: 2),
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 56),
-                    child: TextField(
+                    // 桌面：回车发送、Shift+回车换行（移动端不受影响）
+                    child: EnterToSend(
                       controller: _input,
-                      minLines: 1,
-                      maxLines: 3,
-                      keyboardType: TextInputType.multiline,
-                      textInputAction: TextInputAction.newline,
-                      style: TextStyle(
-                          fontSize: 16,
-                          color: Theme.of(context).brightness == Brightness.dark ? Colors.white : Colors.black),
-                      decoration: InputDecoration(
-                        hintText: _inputRewriting ? '正在改写…' : (_generating ? '正在生成…' : '发一条消息…'),
-                        filled: true,
-                        isDense: true,
-                        fillColor: Theme.of(context).brightness == Brightness.dark
-                            ? Colors.black.withValues(alpha: 0.45)
-                            : Colors.white.withValues(alpha: 0.6),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(20),
-                          borderSide: BorderSide.none,
+                      onSend: (_streaming || _generating || _inputRewriting) ? null : _send,
+                      child: TextField(
+                        controller: _input,
+                        minLines: 1,
+                        maxLines: 3,
+                        keyboardType: TextInputType.multiline,
+                        textInputAction: TextInputAction.newline,
+                        style: TextStyle(
+                            fontSize: 16,
+                            color: Theme.of(context).brightness == Brightness.dark ? Colors.white : Colors.black),
+                        decoration: InputDecoration(
+                          hintText: _inputRewriting ? '正在改写…' : (_generating ? '正在生成…' : '发一条消息…'),
+                          filled: true,
+                          isDense: true,
+                          fillColor: Theme.of(context).brightness == Brightness.dark
+                              ? Colors.black.withValues(alpha: 0.45)
+                              : Colors.white.withValues(alpha: 0.6),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            borderSide: BorderSide.none,
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                         ),
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                       ),
                     ),
                   ),

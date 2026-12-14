@@ -169,6 +169,9 @@ class AppState extends ChangeNotifier {
   Future<void> deleteCharacter(String id) async {
     await _db.deleteCharacter(id);
     characters = await _db.getCharacters();
+    // 删除角色会把它从群成员里摘掉，群列表也要一起刷新
+    groups = await _db.getGroups();
+    await _refreshLastMessages();
     notifyListeners();
   }
 
@@ -481,9 +484,9 @@ class AppState extends ChangeNotifier {
       _db.messageSliceForSession(sessionId, offset, limit);
   Future<List<ChatMessage>> messageSliceForGroup(String groupId, int offset, int limit) =>
       _db.messageSliceForGroup(groupId, offset, limit);
-  Future<int> indexOfMessageForSession(String sessionId, String messageId) =>
+  Future<int?> indexOfMessageForSession(String sessionId, String messageId) =>
       _db.indexOfMessageForSession(sessionId, messageId);
-  Future<int> indexOfMessageForGroup(String groupId, String messageId) =>
+  Future<int?> indexOfMessageForGroup(String groupId, String messageId) =>
       _db.indexOfMessageForGroup(groupId, messageId);
 
   /// 关键词搜索（SQL 侧过滤，不把整段会话读进内存）
@@ -523,6 +526,15 @@ class AppState extends ChangeNotifier {
 
   Future<void> updateMessageContent(String id, String content) =>
       _db.updateMessageContent(id, content);
+
+  Future<bool> replaceAssistantReply(ChatMessage original, String content, String reasoning) async {
+    final replaced = await _db.replaceAssistantReply(original, content, reasoning);
+    if (replaced) {
+      await _refreshLastMessages();
+      notifyListeners();
+    }
+    return replaced;
+  }
 
   Future<void> deleteMessage(String id) => _db.deleteMessage(id);
 

@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
+import 'package:path/path.dart' as p;
 
 /// 全屏查看图片：支持双指缩放 / 双击放大，长按保存到相册。
 class ImageViewerScreen extends StatefulWidget {
@@ -14,6 +16,9 @@ class ImageViewerScreen extends StatefulWidget {
 class _ImageViewerScreenState extends State<ImageViewerScreen> {
   final TransformationController _tc = TransformationController();
 
+  /// 桌面端：gal（相册）不支持，改为"另存为"。
+  bool get _isDesktop => Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+
   @override
   void dispose() {
     _tc.dispose();
@@ -22,6 +27,26 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
 
   Future<void> _save() async {
     final messenger = ScaffoldMessenger.of(context);
+    if (_isDesktop) {
+      try {
+        final src = File(widget.path);
+        if (!src.existsSync()) {
+          messenger.showSnackBar(const SnackBar(content: Text('图片不存在')));
+          return;
+        }
+        final bytes = await src.readAsBytes();
+        final target = await FilePicker.platform.saveFile(
+          dialogTitle: '保存图片',
+          fileName: p.basename(widget.path),
+          bytes: bytes,
+        );
+        if (target == null) return; // 用户取消
+        messenger.showSnackBar(SnackBar(content: Text('已保存到 $target')));
+      } catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('保存失败：$e')));
+      }
+      return;
+    }
     try {
       final has = await Gal.hasAccess();
       if (!has) {
@@ -50,7 +75,7 @@ class _ImageViewerScreenState extends State<ImageViewerScreen> {
         actions: [
           IconButton(
             icon: const Icon(Icons.download),
-            tooltip: '保存到相册',
+            tooltip: _isDesktop ? '另存为…' : '保存到相册',
             onPressed: _save,
           ),
         ],

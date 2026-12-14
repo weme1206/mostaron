@@ -1,5 +1,6 @@
 import '../models/models.dart';
 import '../utils/attachment_text.dart';
+import '../utils/real_time.dart';
 import 'settings_resolver.dart';
 
 class PromptBuilder {
@@ -54,13 +55,10 @@ class PromptBuilder {
           '可以看见其他角色和用户的发言，但不要模仿或替别人说话。');
     }
 
-    // 感应现实：告诉角色当前日期时间
+    // 感知现实：只提供当前设备的本地时间
     if (eff.realSense) {
-      final now = DateTime.now();
-      final d = '${now.year}-${_p2(now.month)}-${_p2(now.day)} ${_p2(now.hour)}:${_p2(now.minute)}';
       sb.writeln();
-      sb.writeln('### 现实时间');
-      sb.writeln('现在是 $d。');
+      sb.writeln(buildRealTimePrompt());
     }
 
     final triggered = triggerWorldbook(worldbook, recentText);
@@ -82,17 +80,21 @@ class PromptBuilder {
       sb.writeln('玩家的身份背景：${eff.userBackground}');
     }
 
-    final agents = agentsMd(memories); // 置顶/关键规则
-    if (agents.isNotEmpty) {
-      sb.writeln();
-      sb.writeln('### 长期记忆（AGENTS.md，必须遵守并保持一致）');
-      sb.writeln(agents);
-    }
-    final recent = recentMemories(memories);
-    if (recent.isNotEmpty) {
-      sb.writeln();
-      sb.writeln('### 相关记忆（自然融入，不要直白复述）');
-      sb.writeln(recent);
+    // 「记忆注入」开关原来完全没生效：不管开没开，记忆都会被塞进提示词。
+    // 这里统一由 eff.memoryEnabled 决定（主设置 / 角色独立设置 / 群聊都走这条路径）。
+    if (eff.memoryEnabled) {
+      final agents = agentsMd(memories); // 置顶/关键规则
+      if (agents.isNotEmpty) {
+        sb.writeln();
+        sb.writeln('### 长期记忆（AGENTS.md，必须遵守并保持一致）');
+        sb.writeln(agents);
+      }
+      final recent = recentMemories(memories);
+      if (recent.isNotEmpty) {
+        sb.writeln();
+        sb.writeln('### 相关记忆（自然融入，不要直白复述）');
+        sb.writeln(recent);
+      }
     }
 
     sb.writeln();
@@ -131,8 +133,6 @@ class PromptBuilder {
     return sb.toString();
   }
 
-  static String _p2(int v) => v.toString().padLeft(2, '0');
-
   static List<WorldbookEntry> triggerWorldbook(List<WorldbookEntry> all, String text) {
     final lower = text.toLowerCase();
     return all
@@ -154,8 +154,13 @@ class PromptBuilder {
   }
 
   /// 最近若干条记忆（非置顶也纳入上下文）
+  ///
+  /// 置顶记忆已经在 AGENTS.md 段落里发过一次了，这里必须排除，
+  /// 否则同一条记忆会被重复注入两遍，白烧 token 还容易让模型反复念叨。
   static String recentMemories(List<MemoryItem> memories) {
-    final list = memories.where((m) => m.content.trim().isNotEmpty).toList();
+    final list = memories
+        .where((m) => !m.pinned && m.content.trim().isNotEmpty)
+        .toList();
     if (list.isEmpty) return '';
     final recent = list.length > 8 ? list.sublist(list.length - 8) : list;
     final sb = StringBuffer();
@@ -163,6 +168,15 @@ class PromptBuilder {
       sb.writeln('- ${m.content.trim()}');
     }
     return sb.toString();
+  }
+
+  /// 从最新在前的界面列表取模型上下文；重生成时只用目标之前的发言。
+  static List<ChatMessage> conversationHistory(List<ChatMessage> newestFirst, {String? beforeId}) {
+    final boundary = beforeId == null ? -1 : newestFirst.indexWhere((m) => m.id == beforeId);
+    if (beforeId != null && boundary < 0) return const [];
+    return newestFirst.skip(boundary + 1)
+        .where((m) => m.role == 'user' || m.role == 'assistant')
+        .toList().reversed.toList();
   }
 
   /// 单聊

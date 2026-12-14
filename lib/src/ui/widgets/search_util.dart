@@ -1,24 +1,8 @@
 import 'package:flutter/material.dart';
-import '../../models/models.dart';
 import '../../utils/action_text.dart';
 
-/// 查找聊天记录的通用工具：过滤 + 关键词高亮文本构建。
+/// 查找聊天记录的通用工具：关键词高亮 + 命中词省略。
 class SearchUtil {
-  /// 返回在所有消息里命中 query 的消息（同一条消息多个关键词只算一条）。
-  /// 返回顺序：最近的消息在最上面（越靠后创建的越靠前）。
-  static List<ChatMessage> search(List<ChatMessage> messages, String query) {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) return [];
-    final words = q.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
-    if (words.isEmpty) return [];
-    final hits = messages.where((m) {
-      final lower = m.content.toLowerCase();
-      return words.any((w) => lower.contains(w));
-    }).toList();
-    // 最近的排最上
-    return hits.reversed.toList();
-  }
-
   /// 构建高亮 [InlineSpan]：命中词显示为主题色，其余正常；用于结果行。
   static List<InlineSpan> highlight(String content, String query, Color hitColor, double scale,
       {Color? normalColor}) {
@@ -37,6 +21,67 @@ class SearchUtil {
       result.addAll(_colorWords(seg.text, words, hitColor, base));
     }
     return result;
+  }
+
+  /// 结果行的完整渲染：先按词高亮，再围绕**所有**命中词省略（尽量覆盖全部命中词）。
+  ///
+  /// 与旧的"先 ellipsizeAround 截字符串、再 highlight"不同，这里：
+  /// 1. 在原始内容上定位出**每一个**命中词的起止区间；
+  /// 2. 取"最早命中"到"最晚命中"作为必须保留的区间，尽量整体放进窗口；
+  ///    跨度超过窗口时，以第一个命中词为锚、省略中间；
+  /// 3. 让命中词尽量贴近窗口开头（前导只保留少量上文），确保落在前两行可见区。
+  ///
+  /// 渲染走 [_colorWords] 纯文本高亮，**不经过 parseActionText**：结果卡片是纯文本预览，
+  /// 不需要把 `(动作)` 渲染成斜体，走动作解析反而会把括号剥掉、导致括号后内容被吞。
+  static List<InlineSpan> resultLine(String content, String query, Color hitColor, double scale,
+      {Color? normalColor, int maxLen = 60, int leadKeep = 12}) {
+    final words = query
+        .trim()
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+    final base = TextStyle(fontSize: 14 * scale, color: normalColor);
+    if (words.isEmpty) {
+      // 无关键词：退回从开头截断，正常渲染
+      return _colorWords(_truncate(content, maxLen), words, hitColor, base);
+    }
+
+    final lower = content.toLowerCase();
+    // 收集所有命中区间（可能同一个词出现多次，都算）
+    final hits = <int>[];
+    for (final w in words) {
+      int from = 0;
+      while (true) {
+        final i = lower.indexOf(w, from);
+        if (i < 0) break;
+        hits.add(i);
+        from = i + w.length;
+      }
+    }
+    if (hits.isEmpty) {
+      return _colorWords(_truncate(content, maxLen), words, hitColor, base);
+    }
+    hits.sort();
+    final first = hits.first;
+
+    // 以第一个命中词为锚，前导只留少量上文，让命中词尽量靠前、落在前两行可见区。
+    // 窗口长度 maxLen；若命中词跨度超过窗口，则省略后面的词（策略 b：装不下以第一个词为锚）。
+    int start = first - leadKeep;
+    if (start < 0) start = 0;
+    int end = start + maxLen;
+    if (end > content.length) end = content.length;
+
+    final window = content.substring(start, end);
+    final head = start > 0 ? '…' : '';
+    final tail = end < content.length ? '…' : '';
+    return _colorWords('$head$window$tail', words, hitColor, base);
+  }
+
+  /// 从开头截断并补省略号（无命中词时的兜底）。
+  static String _truncate(String content, int maxLen) {
+    if (content.length <= maxLen) return content;
+    return '${content.substring(0, maxLen)}…';
   }
 
   static List<TextSpan> _colorWords(String text, List<String> words, Color hit, TextStyle base) {
@@ -67,38 +112,5 @@ class SearchUtil {
       pos = bestIdx + bestLen;
     }
     return spans;
-  }
-
-  /// 计算省略位置：以第一个命中词为参考，保留其两侧上下文（两端省略）。
-  /// 支持多关键词（空格分隔）；若都没命中则从开头截断。
-  static String ellipsizeAround(String content, String query, {int maxLen = 80}) {
-    if (content.length <= maxLen) return content;
-    final words = query
-        .trim()
-        .toLowerCase()
-        .split(RegExp(r'\s+'))
-        .where((w) => w.isNotEmpty)
-        .toList();
-    final lower = content.toLowerCase();
-    // 找最靠前的命中词位置
-    int hit = -1;
-    for (final w in words) {
-      final i = lower.indexOf(w);
-      if (i >= 0 && (hit == -1 || i < hit)) hit = i;
-    }
-    int start;
-    if (hit < 0) {
-      start = 0;
-    } else {
-      // 命中词前保留约 1/3 宽度，确保命中词可见
-      start = hit - maxLen ~/ 3;
-      if (start < 0) start = 0;
-      if (start + maxLen > content.length) start = content.length - maxLen;
-      if (start < 0) start = 0;
-    }
-    final end = (start + maxLen).clamp(0, content.length);
-    final head = start > 0 ? '…' : '';
-    final tail = end < content.length ? '…' : '';
-    return '$head${content.substring(start, end)}$tail';
   }
 }

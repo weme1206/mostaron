@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../models/models.dart';
 import '../state/app_state.dart';
+import '../utils/attachment_text.dart';
 import '../utils/file_utils.dart';
 import 'character_editor_screen.dart';
 import 'chat_screen.dart';
@@ -262,9 +263,9 @@ class _HomeScreenState extends State<HomeScreen> {
         final bg = state.settings.chatBackground;
         final hasBg = bg.isNotEmpty && File(bg).existsSync();
         if (it.group != null) {
-          return _GroupTile(group: it.group!, hasBg: hasBg, lastMsg: state.lastGroupMsg[it.group!.id] ?? '', lastTime: state.lastGroupTime[it.group!.id] ?? 0);
+          return _GroupTile(group: it.group!, hasBg: hasBg, lastMsg: previewOfContent(state.lastGroupMsg[it.group!.id] ?? ''), lastTime: state.lastGroupTime[it.group!.id] ?? 0);
         }
-        return _CharacterTile(character: it.character!, hasBg: hasBg, lastMsg: state.lastCharMsg[it.character!.id] ?? '', lastTime: state.lastCharTime[it.character!.id] ?? 0);
+        return _CharacterTile(character: it.character!, hasBg: hasBg, lastMsg: previewOfContent(state.lastCharMsg[it.character!.id] ?? ''), lastTime: state.lastCharTime[it.character!.id] ?? 0);
       },
     );
   }
@@ -274,15 +275,17 @@ class _HomeScreenState extends State<HomeScreen> {
     final hasBg = bg.isNotEmpty && File(bg).existsSync();
     return GridView.builder(
       padding: EdgeInsets.fromLTRB(12, 12, 12, MediaQuery.of(context).viewPadding.bottom + 12),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2, childAspectRatio: 0.86, crossAxisSpacing: 12, mainAxisSpacing: 12),
+      // 按最大单元宽度自动排列：手机（约 366dp 可用宽）仍是 2 列，
+      // 桌面宽窗口会自然排成更多列，卡片不会被拉成两张巨卡。
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 260, childAspectRatio: 0.86, crossAxisSpacing: 12, mainAxisSpacing: 12),
       itemCount: items.length,
       itemBuilder: (context, i) {
         final it = items[i];
         if (it.group != null) {
-          return _GroupCardGrid(group: it.group!, hasBg: hasBg, lastMsg: state.lastGroupMsg[it.group!.id] ?? '', lastTime: state.lastGroupTime[it.group!.id] ?? 0);
+          return _GroupCardGrid(group: it.group!, hasBg: hasBg, lastMsg: previewOfContent(state.lastGroupMsg[it.group!.id] ?? ''), lastTime: state.lastGroupTime[it.group!.id] ?? 0);
         }
-        return _CharacterCardGrid(character: it.character!, hasBg: hasBg, lastMsg: state.lastCharMsg[it.character!.id] ?? '', lastTime: state.lastCharTime[it.character!.id] ?? 0);
+        return _CharacterCardGrid(character: it.character!, hasBg: hasBg, lastMsg: previewOfContent(state.lastCharMsg[it.character!.id] ?? ''), lastTime: state.lastCharTime[it.character!.id] ?? 0);
       },
     );
   }

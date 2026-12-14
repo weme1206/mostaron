@@ -13,6 +13,7 @@ import '../services/vision_payload.dart';
 import '../services/settings_resolver.dart';
 import '../state/app_state.dart';
 import 'widgets/avatars.dart';
+import 'widgets/enter_to_send.dart';
 import 'widgets/message_bubble.dart';
 import 'widgets/thinking_toggle.dart';
 import '../utils/colors.dart';
@@ -188,9 +189,10 @@ class _ChatScreenState extends State<ChatScreen> {
     int start;
     int limit;
     // 始终用数据库重新计算索引（与分页切片同序，避免查找页传入索引因排序差异而偏移）
-    final targetIdx = widget.initialSearchTargetId != null
+    final foundIndex = widget.initialSearchTargetId != null
         ? await state.indexOfMessageForSession(session.id, widget.initialSearchTargetId!)
         : null;
+    final targetIdx = foundIndex != null && foundIndex < total ? foundIndex : null;
     if (targetIdx != null) {
       // 查找定位：只加载目标上方 10 条 + 下方 10 条
       start = (targetIdx - _searchBefore).clamp(0, total);
@@ -201,9 +203,16 @@ class _ChatScreenState extends State<ChatScreen> {
       limit = total < _pageSize ? total : _pageSize;
       start = total - limit;
     }
-    final msgs = total == 0
+    var msgs = total == 0
         ? <ChatMessage>[]
         : await state.messageSliceForSession(session.id, start, limit);
+    final localTarget = targetIdx == null ? -1 : msgs.indexWhere((m) => m.id == widget.initialSearchTargetId);
+    if (targetIdx != null && localTarget < 0) {
+      total = await state.countMessagesForSession(session.id);
+      limit = total < _pageSize ? total : _pageSize;
+      start = total - limit;
+      msgs = limit == 0 ? <ChatMessage>[] : await state.messageSliceForSession(session.id, start, limit);
+    }
 
     if (!mounted) return;
     setState(() {
@@ -217,13 +226,11 @@ class _ChatScreenState extends State<ChatScreen> {
       _memories = memories;
       // 本地索引：必须按**实际返回条数**算（limit 可能被 total 截断），
       // 否则会差一条、跳到相邻的另一条搜索结果
-      _searchReturnIndex =
-          targetIdx == null || msgs.isEmpty ? -1 : (start + msgs.length - 1 - targetIdx);
-      // 非查找进入直接可见；查找进入先隐藏，等定位完成再显示
-      _positioned = targetIdx == null;
+      _searchReturnIndex = localTarget < 0 ? -1 : msgs.length - 1 - localTarget;
+      _positioned = localTarget < 0;
       _loading = false;
     });
-    if (targetIdx != null) {
+    if (localTarget >= 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scrollToIndex(_searchReturnIndex);
       });
@@ -378,7 +385,21 @@ class _ChatScreenState extends State<ChatScreen> {
     return sb.toString();
   }
 
+  bool _sending = false;
+
   Future<void> _send() async {
+    if (_sending || _generating || _inputRewriting) return;
+    _sending = true;
+    try {
+      await _sendOnce();
+    } catch (e) {
+      if (mounted) _toast('发送失败：$e');
+    } finally {
+      _sending = false;
+    }
+  }
+
+  Future<void> _sendOnce() async {
     final text = _input.text.trim();
     if ((text.isEmpty && _attachments.isEmpty) || _streaming) return;
     final state = context.read<AppState>();
@@ -392,28 +413,15 @@ class _ChatScreenState extends State<ChatScreen> {
     // 若正在查看历史窗口，先切回最新窗口，保证新消息接在最后
     if (_hasNewer) await _ensureLatestWindow();
     session = _session;
-    if (session == null) return;
-    final sid = session.id;
-    await state.insertMessage(ChatMessage(
-      id: id,
-      sessionId: sid,
-      role: 'user',
-      content: content,
-      attachments: atts,
-      createdAt: DateTime.now().millisecondsSinceEpoch,
-    ));
+    if (session == null || !mounted) return;
+    final userMessage = ChatMessage(
+      id: id, sessionId: session.id, role: 'user', content: content,
+      attachments: atts, createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await state.insertMessage(userMessage);
+    if (!mounted) return;
     setState(() {
-      // 最新在前：新消息插到数组开头
-      _messages.insert(
-          0,
-          ChatMessage(
-            id: id,
-            sessionId: sid,
-            role: 'user',
-            content: content,
-            attachments: atts,
-            createdAt: DateTime.now().millisecondsSinceEpoch,
-          ));
+      _messages.insert(0, userMessage);
       _total += 1;
       _input.clear();
       _attachments.clear();
@@ -422,7 +430,7 @@ class _ChatScreenState extends State<ChatScreen> {
     await _streamReply(state);
   }
 
-  Future<void> _streamReply(AppState state) async {
+  Future<void> _streamReply(AppState state, {ChatMessage? replacing}) async {
     if (_streaming) return;
     final character = _character;
     final provider = _resolveProvider(state);
@@ -439,7 +447,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _jumpToBottom(force: true);
     final seq = ++_streamSeq;
     try {
-      await _runStreamReply(state, character, provider);
+      await _runStreamReply(state, character, provider, replacing: replacing);
     } catch (e) {
       // 兜底：任何未预期异常都不允许把 UI 卡死在"等待模型响应…"
       if (mounted && seq == _streamSeq) _toast('生成失败：$e');
@@ -463,13 +471,8 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _runStreamReply(
-      AppState state, Character character, ProviderConfig provider) async {
-    // _messages 是最新在前；发给模型必须是时间正序
-    final history = _messages
-        .where((m) => m.role != 'system' && m.role != 'error' && m.role != 'note')
-        .toList()
-        .reversed
-        .toList();
+      AppState state, Character character, ProviderConfig provider, {ChatMessage? replacing}) async {
+    final history = PromptBuilder.conversationHistory(_messages, beforeId: replacing?.id);
     final payload = PromptBuilder.buildMessages(
       character: character,
       eff: resolveCharacter(state.settings, character),
@@ -507,12 +510,12 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     Future<String?> run({bool stream = true}) async {
+      final api = ApiClient();
       try {
         if (stream) {
           // 统一走流式：deepseek-flash 是思考型模型，正文在 content、思考在 reasoning_content，
           // 只要拿到流式 delta 就能边生成边显示思考。
-          await for (final delta in ApiClient()
-              .streamChat(
+          await for (final delta in api.streamChat(
                 baseUrl: provider.baseUrl,
                 apiKey: provider.apiKey,
                 model: (character.model?.isNotEmpty ?? false) ? character.model! : provider.model,
@@ -520,6 +523,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 temperature: 0.9,
                 // 思考型模型必须留足 token，否则思考吃光 token 导致正文为空
                 maxTokens: usedRich ? 4096 : null,
+                requireCompletion: replacing != null,
               )
               // 首包超时：纯文字 60 秒（思考型模型首包慢）；带图 25 秒（正常几秒必回），
               // 超时就直接降级为非流式重发，不让用户干等一分钟
@@ -538,14 +542,14 @@ class _ChatScreenState extends State<ChatScreen> {
         }
         // 非流式兜底：带图的流式挂住 / 服务端不支持流式多模态时用。
         // completeChatFull 会把 reasoning_content 一起返回，思考内容不会丢。
-        final r = await ApiClient()
-            .completeChatFull(
+        final r = await api.completeChatFull(
               baseUrl: provider.baseUrl,
               apiKey: provider.apiKey,
               model: (character.model?.isNotEmpty ?? false) ? character.model! : provider.model,
               messages: payload,
               temperature: 0.9,
               maxTokens: 4096,
+              useReasoningFallback: replacing == null,
             )
             .timeout(const Duration(seconds: 90));
         buf.write(r.content);
@@ -559,6 +563,8 @@ class _ChatScreenState extends State<ChatScreen> {
         return null;
       } catch (e) {
         return e is ApiException ? e.message : e.toString();
+      } finally {
+        api.close();
       }
     }
 
@@ -581,6 +587,25 @@ class _ChatScreenState extends State<ChatScreen> {
       buf.clear();
       rbuf.clear();
       errText = await run();
+    }
+
+    if (replacing != null) {
+      if (!mounted) return;
+      final content = buf.toString().trim();
+      if (errText != null || content.isEmpty) {
+        _toast('未替换原回复：${errText ?? '模型没有返回正文'}');
+        return;
+      }
+      final reasoning = rbuf.toString().trim();
+      final replaced = await state.replaceAssistantReply(replacing, content, reasoning);
+      if (!mounted) return;
+      if (!replaced) {
+        _toast('原回复已变动，未替换');
+        return;
+      }
+      setState(() => _messages = _messages.map((m) => m.id == replacing.id
+          ? m.copyWith(content: content, reasoning: reasoning) : m).toList());
+      return;
     }
 
     // 思考型模型有时只吐 reasoning_content（token 被思考吃光），
@@ -751,10 +776,11 @@ class _ChatScreenState extends State<ChatScreen> {
         ],
       ),
     );
-    if (ok == true) {
+    if (ok == true && mounted) {
       final state = context.read<AppState>();
       final newContent = ctrl.text.trim();
       await state.updateMessageContent(m.id, newContent);
+      if (!mounted) return;
       setState(() {
         final idx = _messages.indexWhere((x) => x.id == m.id);
         if (idx >= 0) _messages[idx] = _messages[idx].copyWith(content: newContent);
@@ -807,13 +833,19 @@ class _ChatScreenState extends State<ChatScreen> {
     final seq = ++_streamSeq;
     try {
       try {
-        await for (final delta in ApiClient().streamChat(
-          baseUrl: provider.baseUrl,
-          apiKey: provider.apiKey,
-          model: (character.model?.isNotEmpty ?? false) ? character.model! : provider.model,
-          messages: payload,
-          temperature: 0.9,
-        )) {
+        await for (final delta in ApiClient()
+            .streamChat(
+              baseUrl: provider.baseUrl,
+              apiKey: provider.apiKey,
+              model: (character.model?.isNotEmpty ?? false) ? character.model! : provider.model,
+              messages: payload,
+              temperature: 0.9,
+            )
+            // 续写原来没有任何超时：服务端半路不回包时，"继续"会一直转圈不报错
+            .timeout(const Duration(seconds: 60), onTimeout: (sink) {
+          sink.addError(ApiException('响应超时（60 秒没有新内容）'));
+          sink.close();
+        })) {
           if (!mounted) return;
           setState(() {
             if (delta.content.isNotEmpty) _streamText += delta.content;
@@ -822,8 +854,9 @@ class _ChatScreenState extends State<ChatScreen> {
           _jumpToBottom();
         }
       } on ApiException catch (e) {
-        if (mounted) setState(() => _streamText += '\n[错误] ${e.message}');
+        if (mounted) _toast('续写失败：${e.message}');
       }
+      if (!mounted || (_streamText.trim().isEmpty && _streamReasoning.trim().isEmpty)) return;
       final asst = ChatMessage(
         id: id,
         sessionId: session.id,
@@ -866,13 +899,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _toast('没有可重新生成的消息');
       return;
     }
-    final removed = _messages[newestAssistant];
-    await state.deleteMessage(removed.id);
-    setState(() {
-      _messages.removeAt(newestAssistant);
-      if (_total > 0) _total -= 1;
-    });
-    await _streamReply(state);
+    await _streamReply(state, replacing: _messages[newestAssistant]);
   }
 
   /// AI 生成用户下一句回复，填入输入框（不发送）
@@ -905,11 +932,9 @@ class _ChatScreenState extends State<ChatScreen> {
       'role': 'user',
       'content': '请以玩家「${eff.userName}」的身份，说出下一句自然的话，直接输出内容，不要解释或引号。',
     });
+    final originalDraft = _input.text;
     try {
-      setState(() {
-        _input.clear();
-        _generating = true;
-      });
+      setState(() => _generating = true);
       final text = (await ApiClient().completeChat(
         baseUrl: provider.baseUrl,
         apiKey: provider.apiKey,
@@ -919,7 +944,7 @@ class _ChatScreenState extends State<ChatScreen> {
       )).trim();
       if (mounted) {
         setState(() {
-          _input.text = text;
+          if (text.isNotEmpty && _input.text == originalDraft) _input.text = text;
           _generating = false;
         });
       }
@@ -1699,25 +1724,30 @@ class _ChatScreenState extends State<ChatScreen> {
                       const SizedBox(height: 2),
                       ConstrainedBox(
                         constraints: const BoxConstraints(maxHeight: 56),
-                        child: TextField(
+                        // 桌面：回车发送、Shift+回车换行（移动端不受影响）
+                        child: EnterToSend(
                           controller: _input,
-                          minLines: 1,
-                          maxLines: 3,
-                          keyboardType: TextInputType.multiline,
-                          textInputAction: TextInputAction.newline,
-                          style: const TextStyle(fontSize: 16),
-                          decoration: InputDecoration(
-                            hintText: _inputRewriting ? '正在改写…' : (_generating ? '正在生成…' : '发一条消息…'),
-                            filled: true,
-                            isDense: true,
-                            fillColor: Theme.of(context).brightness == Brightness.dark
-                                ? Colors.black.withValues(alpha: 0.45)
-                                : Colors.white.withValues(alpha: 0.6),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(20),
-                              borderSide: BorderSide.none,
+                          onSend: (_streaming || _generating || _inputRewriting) ? null : _send,
+                          child: TextField(
+                            controller: _input,
+                            minLines: 1,
+                            maxLines: 3,
+                            keyboardType: TextInputType.multiline,
+                            textInputAction: TextInputAction.newline,
+                            style: const TextStyle(fontSize: 16),
+                            decoration: InputDecoration(
+                              hintText: _inputRewriting ? '正在改写…' : (_generating ? '正在生成…' : '发一条消息…'),
+                              filled: true,
+                              isDense: true,
+                              fillColor: Theme.of(context).brightness == Brightness.dark
+                                  ? Colors.black.withValues(alpha: 0.45)
+                                  : Colors.white.withValues(alpha: 0.6),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(20),
+                                borderSide: BorderSide.none,
+                              ),
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                             ),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                           ),
                         ),
                       ),

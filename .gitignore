@@ -51,3 +51,8 @@ android/key.properties
 android/local.properties
 *.keystore
 **/build/
+
+# 发布产物不进版本库：APK / 安装包请上传到 GitHub Releases
+*.apk
+*.aab
+mostaron-v*-windows.zip

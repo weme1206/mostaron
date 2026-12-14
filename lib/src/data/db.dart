@@ -1,24 +1,52 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../models/models.dart';
 
 class AppDatabase {
   AppDatabase._();
   static final AppDatabase instance = AppDatabase._();
 
+  /// 使用同一套建表逻辑的独立数据库，供回归测试使用。
+  AppDatabase.withDatabaseFactory(DatabaseFactory factory, String path) {
+    _init = factory.openDatabase(path, options: OpenDatabaseOptions(
+      version: 10,
+      onCreate: (db, _) => _createTables(db),
+      onUpgrade: _upgrade,
+    ));
+  }
+
+  Future<Database>? _init;
+
   Database? _db;
 
   Future<Database> get db async {
-    _db ??= await _open();
+    _db ??= await (_init ??= _open());
     return _db!;
   }
 
+  /// 是否桌面平台（Windows / macOS / Linux）。
+  /// 桌面没有 sqflite 原生实现，需要换用 sqflite_common_ffi。
+  static bool get isDesktop =>
+      !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+
   Future<Database> _open() async {
-    final dir = await getDatabasesPath();
-    final path = p.join(dir, 'mostaron.db');
+    final String path;
+    if (isDesktop) {
+      // 桌面：初始化 ffi 工厂，并把库放到应用支持目录（随用户数据，不随安装目录）
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final dir = await getApplicationSupportDirectory();
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      path = p.join(dir.path, 'mostaron.db');
+    } else {
+      final dir = await getDatabasesPath();
+      path = p.join(dir, 'mostaron.db');
+    }
     return openDatabase(
       path,
       version: 10,
@@ -404,15 +432,28 @@ class AppDatabase {
 
   Future<void> deleteCharacter(String id) async {
     final d = await db;
-    final sessions = await d.query('sessions', where: 'character_id = ?', whereArgs: [id]);
-    for (final s in sessions) {
-      await d.delete('messages', where: 'session_id = ?', whereArgs: [s['id']]);
-    }
-    await d.delete('sessions', where: 'character_id = ?', whereArgs: [id]);
-    await d.delete('messages', where: 'sender_id = ?', whereArgs: [id]);
-    // 记忆、世界书随角色一起清理，避免留下孤儿数据
-    await d.delete('memories', where: 'character_id = ?', whereArgs: [id]);
-    await d.delete('characters', where: 'id = ?', whereArgs: [id]);
+    await d.transaction((txn) async {
+      final groups = await txn.query('groups');
+      for (final row in groups) {
+        final g = ChatGroup.fromMap(row);
+        if (g.memberIds.contains(id)) {
+          await txn.update(
+            'groups',
+            {'member_ids': jsonEncode(g.memberIds.where((e) => e != id).toList())},
+            where: 'id = ?', whereArgs: [g.id],
+          );
+        }
+        // 用实际群 ID 精确匹配，也清理已退出该群的角色记忆。
+        await txn.delete('memories', where: 'character_id = ?',
+            whereArgs: ['group_${g.id}_char_$id']);
+      }
+      await txn.rawDelete('DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE character_id = ?)', [id]);
+      await txn.delete('sessions', where: 'character_id = ?', whereArgs: [id]);
+      await txn.delete('messages', where: 'sender_id = ?', whereArgs: [id]);
+      await txn.delete('memories', where: 'character_id = ?', whereArgs: [id]);
+      await txn.delete('worldbook', where: 'character_id = ?', whereArgs: [id]);
+      await txn.delete('characters', where: 'id = ?', whereArgs: [id]);
+    });
   }
 
   // ---------------- Sessions ----------------
@@ -517,25 +558,23 @@ class AppDatabase {
     return rows.map(ChatMessage.fromMap).toList();
   }
 
-  /// 全局索引（0-based，按 created_at 升序）
-  Future<int> indexOfMessageForSession(String sessionId, String messageId) async {
-    final d = await db;
-    final r = await d.rawQuery('''
-      SELECT COUNT(*) c FROM messages
-      WHERE session_id = ? AND (created_at < (SELECT created_at FROM messages WHERE id = ?)
-        OR (created_at = (SELECT created_at FROM messages WHERE id = ?) AND rowid < (SELECT rowid FROM messages WHERE id = ?)))
-    ''', [sessionId, messageId, messageId, messageId]);
-    return Sqflite.firstIntValue(r) ?? 0;
-  }
+  /// 按分页的 SQL 排序定位；不存在或属于其他聊天时返回 null。
+  Future<int?> indexOfMessageForSession(String sessionId, String messageId) =>
+      _indexOfMessage('session_id', sessionId, messageId);
 
-  Future<int> indexOfMessageForGroup(String groupId, String messageId) async {
+  Future<int?> indexOfMessageForGroup(String groupId, String messageId) =>
+      _indexOfMessage('group_id', groupId, messageId);
+
+  Future<int?> _indexOfMessage(String scope, String scopeId, String messageId) async {
     final d = await db;
-    final r = await d.rawQuery('''
-      SELECT COUNT(*) c FROM messages
-      WHERE group_id = ? AND (created_at < (SELECT created_at FROM messages WHERE id = ?)
-        OR (created_at = (SELECT created_at FROM messages WHERE id = ?) AND rowid < (SELECT rowid FROM messages WHERE id = ?)))
-    ''', [groupId, messageId, messageId, messageId]);
-    return Sqflite.firstIntValue(r) ?? 0;
+    final rows = await d.rawQuery('''
+      SELECT (SELECT COUNT(*) FROM messages AS prior
+        WHERE prior.$scope = target.$scope
+          AND (prior.created_at < target.created_at
+            OR (prior.created_at = target.created_at AND prior.rowid < target.rowid))) AS position
+      FROM messages AS target WHERE target.id = ? AND target.$scope = ?
+    ''', [messageId, scopeId]);
+    return rows.isEmpty ? null : rows.first['position'] as int;
   }
 
   Future<ChatMessage?> getMessage(String id) async {
@@ -566,6 +605,16 @@ class AppDatabase {
   Future<void> updateMessageContent(String id, String content) async {
     final d = await db;
     await d.update('messages', {'content': content}, where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 只替换仍未被删除或改动的原回复，保留原 ID、时间和位置。
+  Future<bool> replaceAssistantReply(ChatMessage original, String content, String reasoning) async {
+    if (original.role != 'assistant' || content.trim().isEmpty) return false;
+    final d = await db;
+    final count = await d.update('messages', {'content': content, 'reasoning': reasoning},
+      where: "id = ? AND role = 'assistant' AND content IS ? AND COALESCE(reasoning, '') = ?",
+      whereArgs: [original.id, original.content, original.reasoning]);
+    return count == 1;
   }
 
   /// 某角色最近一条消息内容
@@ -642,7 +691,7 @@ class AppDatabase {
   }
 
   /// 关键词搜索（SQL 侧过滤，避免把整段会话读进内存）。
-  /// 多个关键词之间是"任一命中"（与本地 SearchUtil.search 保持一致）。
+  /// 多个关键词之间是"任一命中"。
   Future<List<ChatMessage>> searchMessages({
     String? sessionId,
     String? groupId,
@@ -653,8 +702,11 @@ class AppDatabase {
     final d = await db;
     final keys = sessionId != null ? 'session_id = ?' : 'group_id = ?';
     final keyArg = sessionId ?? groupId ?? '';
-    final like = words.map((_) => 'content LIKE ?').join(' OR ');
-    final args = <Object?>[keyArg, ...words.map((w) => '%$w%'), limit];
+    // 关键词里的 % 和 _ 是 LIKE 的通配符：搜 "50%" 会被当成"以 50 开头"，
+    // 搜 "_" 更是能匹配一切。这里转义掉，让它们按字面意思匹配。
+    String esc(String w) => w.replaceAllMapped(RegExp(r'[\\%_]'), (m) => '\\${m[0]}');
+    final like = words.map((_) => "content LIKE ? ESCAPE '\\'").join(' OR ');
+    final args = <Object?>[keyArg, ...words.map((w) => '%${esc(w)}%'), limit];
     final rows = await d.rawQuery('''
       SELECT * FROM messages
       WHERE $keys AND ($like)

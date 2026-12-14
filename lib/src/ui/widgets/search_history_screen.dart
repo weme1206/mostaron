@@ -59,7 +59,10 @@ class _SearchHistoryScreenState extends State<SearchHistoryScreen> {
     if (mounted) setState(() => _loading = false);
   }
 
+  int _searchGeneration = 0;
+
   Future<void> _search(String q) async {
+    final generation = ++_searchGeneration;
     final words = q
         .trim()
         .toLowerCase()
@@ -76,7 +79,9 @@ class _SearchHistoryScreenState extends State<SearchHistoryScreen> {
       groupId: widget.groupId,
       words: words,
     );
-    if (mounted) setState(() => _results = list);
+    if (mounted && generation == _searchGeneration) {
+      setState(() => _results = list);
+    }
   }
 
   /// 打开聊天页并定位到该消息；查找页保留在栈中，返回键会回到查找结果页。
@@ -90,6 +95,11 @@ class _SearchHistoryScreenState extends State<SearchHistoryScreen> {
       idx = await state.indexOfMessageForGroup(widget.groupId!, m.id);
     }
     if (!context.mounted) return;
+    if (idx == null) {
+      setState(() => _results = _results.where((row) => row.id != m.id).toList());
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('这条消息已不存在')));
+      return;
+    }
     if (widget.characterId != null) {
       Navigator.push(
         context,
@@ -222,7 +232,6 @@ class _ResultCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final shown = SearchUtil.ellipsizeAround(message.content, query);
     return Card(
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -247,7 +256,7 @@ class _ResultCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text.rich(
-                      TextSpan(children: SearchUtil.highlight(shown, query, hitColor, scale, normalColor: scheme.onSurface)),
+                      TextSpan(children: SearchUtil.resultLine(message.content, query, hitColor, scale, normalColor: scheme.onSurface)),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),

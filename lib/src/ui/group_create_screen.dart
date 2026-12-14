@@ -58,9 +58,9 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
     final g = widget.cloneFrom;
     final s = context.read<AppState>().settings;
     _name = TextEditingController(text: g != null ? '${g.name} 副本' : (src?.name ?? ''));
-    _uname = TextEditingController(text: (g?.userName.isNotEmpty ?? false) ? g!.userName : s.personaName);
-    _ugender = TextEditingController(text: (g?.userGender.isNotEmpty ?? false) ? g!.userGender : s.personaGender);
-    _ubg = TextEditingController(text: (g?.userBackground.isNotEmpty ?? false) ? g!.userBackground : s.personaBackground);
+    _uname = TextEditingController(text: src?.userName ?? s.personaName);
+    _ugender = TextEditingController(text: src?.userGender ?? s.personaGender);
+    _ubg = TextEditingController(text: src?.userBackground ?? s.personaBackground);
     _memberIds = List.of(g?.memberIds ?? widget.initialMemberIds ?? (widget.group?.memberIds ?? []));
     _avatar = g?.avatar ?? widget.group?.avatar ?? '';
     _background = g?.background ?? widget.group?.background ?? '';
@@ -161,6 +161,7 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请至少选择两个角色')));
       return;
     }
+    final source = widget.cloneFrom ?? widget.group;
     final g = ChatGroup(
       id: _gid,
       name: _name.text.trim(),
@@ -176,10 +177,10 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
       lastActivity: widget.group?.lastActivity ?? 0,
       userName: _uname.text.trim(),
       userGender: _ugender.text.trim(),
-      // 编辑时保留：群独立的接口/模型、与玩家的关系
-      userRelation: widget.group?.userRelation ?? '',
-      providerId: widget.group?.providerId,
-      model: widget.group?.model,
+      // 编辑和仅克隆配置时都保留群的接口、模型与关系。
+      userRelation: source?.userRelation ?? '',
+      providerId: source?.providerId,
+      model: source?.model,
       userBackground: _ubg.text.trim(),
       createdAt: widget.group?.createdAt ?? DateTime.now().millisecondsSinceEpoch,
       pinned: widget.group?.pinned ?? false,
