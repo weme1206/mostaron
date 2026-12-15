@@ -1,13 +1,15 @@
 import 'package:flutter/foundation.dart';
 import '../data/db.dart';
 import '../models/models.dart';
-import '../services/api_client.dart';
+import '../services/memory_helper.dart';
+import '../services/memory_review.dart';
 import '../services/export_service.dart';
 import '../services/settings_resolver.dart';
 import '../services/character_card_service.dart';
 
 class AppState extends ChangeNotifier {
-  final AppDatabase _db = AppDatabase.instance;
+  final AppDatabase _db;
+  AppState({AppDatabase? database}) : _db = database ?? AppDatabase.instance;
 
   AppSettings settings = AppSettings();
   List<ProviderConfig> providers = [];
@@ -326,13 +328,103 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  MemoryAI? memoryAI(String owner, {String? groupId, String? characterId}) {
+    final group = groupId == null ? null : groups.where((g) => g.id == groupId).firstOrNull;
+    if (groupId != null && group == null) return null;
+    final memberId = characterId ?? (group == null ? owner : null);
+    final character = characters.where((c) => c.id == memberId).firstOrNull;
+    if (memberId != null && character == null) return null;
+    if (group == null && owner != character?.id) return null;
+    if (group != null) {
+      if (character == null) {
+        if (group.memoryMode != 'whole' || owner != 'group_${group.id}') return null;
+      } else if (group.memoryMode == 'whole' || !group.memberIds.contains(character.id) || groupMemoryOwner(group, character) != owner) {
+        return null;
+      }
+    }
+    final providerId = group != null ? group.providerId : character?.providerId;
+    final provider = providerId == null || providerId.isEmpty ? getProviderById(null)
+        : providers.where((p) => p.id == providerId).firstOrNull;
+    final model = group != null ? group.model : character?.model;
+    if (provider == null || provider.baseUrl.trim().isEmpty) return null;
+    final selectedModel = model?.trim().isNotEmpty == true ? model!.trim() : provider.model;
+    if (selectedModel.trim().isEmpty) return null;
+    final lens = MemoryLens(owner: owner, character: character, group: group,
+      identity: group != null ? resolveGroup(settings, group) : resolveCharacter(settings, character!),
+      members: group == null ? const {} : {
+        for (final c in characters.where((c) => group.memberIds.contains(c.id))) c.id: c.name,
+      });
+    return MemoryAI(lens, provider, selectedModel);
+  }
+
+  final Set<String> _extracting = {};
+  final Set<String> _reviewing = {};
+
+  Future<bool> extractMemory(MemoryAI ai, List<ChatMessage> history,
+      {bool pinned = false, MemoryCall? complete}) async {
+    final owner = ai.lens.owner;
+    if (_reviewing.contains(owner) || !_extracting.add(owner)) return false;
+    try {
+      final revision = _db.memoryDataRevision;
+      final existing = await memoriesFor(owner);
+      final text = await ai.lens.extract(history, existing, complete ?? ai.call);
+      if (text == null || _reviewing.contains(owner)) return false;
+      final saved = await _db.insertExtractedMemory(MemoryItem(
+        id: _uid(), characterId: owner, content: text, pinned: pinned,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+      ), revision);
+      if (saved && !pinned) await _scheduleCompression(owner, ai: ai);
+      return saved;
+    } finally {
+      _extracting.remove(owner);
+    }
+  }
+
+  Future<MemoryReview?> prepareMemoryReview(MemoryAI ai, {
+    required bool Function() cancelled,
+    required void Function(int, int) onProgress,
+    MemoryCall? complete,
+  }) async {
+    final owner = ai.lens.owner;
+    if (!_reviewing.add(owner)) throw StateError('正在整理这份记忆');
+    final token = _uid();
+    var keep = false;
+    try {
+      final before = await _db.prepareMemoryBackup(owner, token);
+      if (before.every((m) => m.pinned)) return null;
+      final review = await MemoryReview.prepare(ai.lens, token, before, complete ?? ai.call,
+          cancelled: cancelled, onProgress: onProgress);
+      keep = true;
+      return review;
+    } finally {
+      if (!keep) {
+        _reviewing.remove(owner);
+        await _db.discardMemoryDraft(owner, token);
+      }
+    }
+  }
+
+  Future<void> discardMemoryReview(MemoryReview review) async {
+    try {
+      await _db.discardMemoryDraft(review.owner, review.token);
+    } finally {
+      _reviewing.remove(review.owner);
+    }
+  }
+
+  Future<bool> applyMemoryReview(MemoryReview review, {List<MemoryItem>? selected}) =>
+      _db.applyMemoryReview(review.owner, review.token, selected ?? review.after);
+  Future<int?> memoryRollbackTime(String owner) => _db.memoryRollbackTime(owner);
+  Future<bool> rollbackMemoryReview(String owner) => _db.rollbackMemoryReview(owner);
+
   Future<void> addMemory(MemoryItem m) async {
     await _db.upsertMemory(m);
-    final limit = await _memoryLimitFor(m.characterId);
-    if (limit > 0) {
-      // 记忆达到上限时压缩最老的记忆（不阻塞调用方）
-      _maybeCompressMemories(m.characterId, limit);
-    }
+    if (!m.pinned) await _scheduleCompression(m.characterId);
+  }
+
+  Future<void> _scheduleCompression(String? owner, {MemoryAI? ai}) async {
+    final limit = await _memoryLimitFor(owner);
+    if (limit > 0) _maybeCompressMemories(owner, limit, ai: ai);
   }
 
   /// 记忆压缩（用户设定）：
@@ -340,9 +432,9 @@ class AppState extends ChangeNotifier {
   ///   keepCount     = floor(compressCount × (1 − 压缩比例))
   ///   keepCount == 0 → 直接删除这批记忆
   /// 置顶记忆永不参与压缩。
-  Future<void> _maybeCompressMemories(String? ownerId, int limit) async {
+  Future<void> _maybeCompressMemories(String? ownerId, int limit, {MemoryAI? ai}) async {
     final key = ownerId ?? '__global__';
-    if (_compressing.contains(key)) return;
+    if (_compressing.contains(key) || _reviewing.contains(key)) return;
     _compressing.add(key);
     try {
       final all = await _db.getMemories(ownerId);
@@ -355,38 +447,29 @@ class AppState extends ChangeNotifier {
       final compressCount = (nonPinned.length * countRatio).floor();
       if (compressCount < 1) return;
       final targets = nonPinned.take(compressCount).toList(); // 最老的
-      final keepCount = (compressCount * (1 - keepRatio)).floor();
-      final ids = targets.map((m) => m.id).toList();
-
-      if (keepCount < 1) {
-        // 压缩比例 100%（或向下取整为 0）→ 直接删除旧记忆
-        await _db.deleteMemoriesByIds(ids);
-        notifyListeners();
+      // 只有显式选择 100% 时才允许直接清理。取整不能把一次压缩变成删除。
+      if (keepRatio == 1) {
+        if (!_reviewing.contains(key)) await _db.compressMemoryRows(ownerId, targets, []);
         return;
       }
-
-      final lines = await _summarizeMemories(targets, keepCount);
-      if (lines == null || lines.isEmpty) {
-        // 无可用接口或失败：退化为直接删除这批，避免无限增长
-        await _db.deleteMemoriesByIds(ids);
-        notifyListeners();
-        return;
-      }
-      final baseTime = targets.first.createdAt;
-      final items = <MemoryItem>[];
-      for (var i = 0; i < lines.length; i++) {
-        items.add(MemoryItem(
-          id: '${DateTime.now().microsecondsSinceEpoch}_s$i',
-          characterId: ownerId,
-          content: lines[i],
-          pinned: false,
-          createdAt: baseTime + i,
-          kind: 'summary',
-          summaryOf: ids,
-        ));
-      }
-      await _db.deleteMemoriesByIds(ids, insert: items);
-      notifyListeners();
+      if (targets.length < 2 || ownerId == null) return;
+      final active = ai ?? _compressionAI(ownerId);
+      if (active == null || targets.fold<int>(0, (n, m) => n + m.content.length) > 24000) return;
+      final keepCount = (compressCount * (1 - keepRatio)).floor().clamp(1, compressCount - 1);
+      final raw = await active.call(active.lens.request(
+        '压缩旧记忆，按时间顺序合并重复事件，保留不同事实和待核实的两种说法，保持${active.lens.whole ? '中立第三人称' : '第一人称'}口吻与自然称呼。只返回 JSON 字符串数组，1 到 $keepCount 条。',
+        {'旧记忆': [for (final m in targets) '[${memoryTime(m.createdAt)}] ${m.content}'],
+         '既有记忆': memoryContext(all.where((m) => !targets.contains(m)).toList())},
+      ));
+      final lines = decodeMemoryArray(raw);
+      if (_reviewing.contains(key) || lines.isEmpty || lines.length > keepCount ||
+          lines.any((line) => line is! String || !validMemory(line))) return;
+      final ids = {for (final m in targets) ...[m.id, ...m.summaryOf]}.toList();
+      final items = [for (final (i, text) in lines.cast<String>().indexed) MemoryItem(
+        id: '${_uid()}_s$i', characterId: ownerId, content: text.trim(),
+        createdAt: targets.last.createdAt, kind: 'summary', summaryOf: ids,
+      )];
+      await _db.compressMemoryRows(ownerId, targets, items);
     } catch (_) {
       // 压缩失败保持原样
     } finally {
@@ -394,43 +477,18 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// 让模型把旧记忆压缩成 [keepCount] 条；失败返回 null。
-  Future<List<String>?> _summarizeMemories(List<MemoryItem> targets, int keepCount) async {
-    final provider = getProviderById(null);
-    if (provider == null) return null;
-    final buf = StringBuffer();
-    for (final m in targets) {
-      final text = m.content.trim();
-      if (text.isNotEmpty) buf.writeln('- $text');
+  MemoryAI? _compressionAI(String owner) {
+    if (characters.any((c) => c.id == owner)) return memoryAI(owner);
+    for (final g in groups) {
+      if (owner == 'group_${g.id}') return memoryAI(owner, groupId: g.id);
+      if (g.memoryMode != 'separate') continue;
+      for (final id in g.memberIds) {
+        if (owner == 'group_${g.id}_char_$id') {
+          return memoryAI(owner, groupId: g.id, characterId: id);
+        }
+      }
     }
-    if (buf.isEmpty) return const [];
-    try {
-      final raw = (await ApiClient().completeChat(
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
-        model: provider.model,
-        messages: [
-          {
-            'role': 'system',
-            'content': '你是记忆整理助手。请把下面这些旧记忆压缩合并成 $keepCount 条更精炼的记忆：'
-                '合并重复与同类内容，保留关键事实（人物关系、约定、偏好、重要事件），'
-                '每行一条，以"- "开头。只输出记忆条目本身，不要解释、不要续写。',
-          },
-          {'role': 'user', 'content': buf.toString()},
-        ],
-        temperature: 0.3,
-      ))
-          .trim();
-      final lines = raw
-          .split('\n')
-          .map((l) => l.replaceFirst(RegExp(r'^[-*•\d\.\)\s]+'), '').trim())
-          .where((l) => l.isNotEmpty && l != '无' && l.length > 1)
-          .toList();
-      if (lines.isEmpty) return null;
-      return lines.length > keepCount ? lines.sublist(0, keepCount) : lines;
-    } catch (_) {
-      return null;
-    }
+    return null;
   }
 
   Future<int> _memoryLimitFor(String? characterId) async {
@@ -473,7 +531,7 @@ class AppState extends ChangeNotifier {
 
   Future<List<ChatSession>> sessionsFor(String characterId) => _db.getSessionsForCharacter(characterId);
 
-  Future<List<ChatMessage>> messagesFor(String sessionId) => _db.getMessages(sessionId);
+  Future<List<ChatMessage>> messagesFor(String sessionId, {int? limit}) => _db.getMessages(sessionId, limit: limit);
 
   // ---- 分页（窗口加载）----
   Future<int> countMessagesForSession(String sessionId) => _db.countMessagesForSession(sessionId);
@@ -592,7 +650,7 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<List<ChatMessage>> groupMessages(String groupId) => _db.getGroupMessages(groupId);
+  Future<List<ChatMessage>> groupMessages(String groupId, {int? limit}) => _db.getGroupMessages(groupId, limit: limit);
 
   // ---------------- Export / Import ----------------
   Future<Map<String, dynamic>> exportData({bool includeProviders = true}) =>

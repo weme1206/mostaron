@@ -606,7 +606,7 @@ class _ChatSettingsSectionState extends State<_ChatSettingsSection> {
             SwitchListTile(
               dense: true,
               title: const Text('记忆达上限自动压缩'),
-              subtitle: const Text('达上限时压缩最老的记忆，置顶记忆不受影响'),
+              subtitle: const Text('达上限时压缩最老的记忆，失败保留原文；置顶记忆不受影响'),
               value: s.memoryAutoPrune,
               onChanged: (v) => context.read<AppState>().updateSettings(s.copyWith(memoryAutoPrune: v)),
             ),

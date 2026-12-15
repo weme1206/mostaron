@@ -202,6 +202,7 @@ class ApiClient {
     double temperature = 0.8,
     int? maxTokens,
     bool useReasoningFallback = true,
+    bool requireComplete = false,
   }) async {
     final endpoint = buildEndpoint(baseUrl);
     final body = <String, dynamic>{
@@ -228,7 +229,12 @@ class ApiClient {
       final data = jsonDecode(text) as Map<String, dynamic>;
       final choices = data['choices'];
       if (choices is List && choices.isNotEmpty) {
-        final msg = (choices[0] as Map<String, dynamic>)['message'];
+        final choice = choices[0] as Map<String, dynamic>;
+        final finish = choice['finish_reason'];
+        if (requireComplete && finish != null && finish != 'stop' && finish != 'end_turn') {
+          throw ApiException('模型未完整返回记忆');
+        }
+        final msg = choice['message'];
         if (msg is Map<String, dynamic>) {
           final c = msg['content'];
           final r = msg['reasoning_content'] ?? msg['reasoning'];

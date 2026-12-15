@@ -7,7 +7,6 @@ import 'package:provider/provider.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
-import '../services/memory_helper.dart';
 import '../services/prompt_builder.dart';
 import '../services/vision_payload.dart';
 import '../services/settings_resolver.dart';
@@ -674,7 +673,9 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     // 先复位流式状态（解锁输入）再做自动记忆，避免长耗时阻塞发送
     _endStreaming();
-    await _autoMemory(state);
+    if (mounted && errText == null && buf.toString().trim().isNotEmpty) {
+      await _autoMemory(state);
+    }
   }
 
   /// 自动生成长记忆（每 every 条角色回复触发一次）
@@ -687,40 +688,19 @@ class _ChatScreenState extends State<ChatScreen> {
     // 用"角色已回复的条数"作为计数（查库，不受窗口加载影响），避免奇偶错位
     final turns = _session == null ? 0 : await state.countAssistantForSession(_session!.id);
     if (turns == 0 || turns % every != 0) return;
-    final provider = _resolveProvider(state);
-    if (provider == null || _character == null) return;
-    // _messages 是最新在前；发给模型必须是时间正序
-    final history = _messages
-        .where((m) => m.role != 'system' && m.role != 'error' && m.role != 'note')
-        .toList()
-        .reversed
-        .toList();
-    if (history.isEmpty) return;
-    // 把最近对话整理成"一段文本"交给模型提炼，避免模型把它当成对话续写
-    final tail = history.length > 8 ? history.sublist(history.length - 8) : history;
-    final transcript = MemoryHelper.buildTranscript(
-      tail.map((m) => (m.role == 'user' ? '玩家' : _character!.name, m.content)).toList(),
-    );
-    final payload = MemoryHelper.buildMessages(transcript);
+    final c = _character;
+    if (c == null) return;
     try {
-      final t = (await ApiClient().completeChat(
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
-        model: (_character!.model?.isNotEmpty ?? false) ? _character!.model! : provider.model,
-        messages: payload,
-        temperature: 0.3,
-      )).trim();
-      if (MemoryHelper.isValid(t)) {
-        await state.addMemory(MemoryItem(
-          id: DateTime.now().microsecondsSinceEpoch.toString(),
-          characterId: _character!.id,
-          content: MemoryHelper.clean(t),
-        ));
-        final ms = await state.memoriesFor(_character!.id);
+      final ai = state.memoryAI(c.id);
+      if (ai == null) return;
+      final history = _messages.where((m) => m.role == 'assistant' || m.role == 'user')
+          .take((every * 2 + 2).clamp(8, 100)).toList().reversed.toList();
+      if (await state.extractMemory(ai, history)) {
+        final ms = await state.memoriesFor(c.id);
         if (mounted) setState(() => _memories = ms);
       }
     } catch (_) {
-      // 忽略自动记忆失败
+      // 保留原有记忆，自动提炼失败不打断聊天。
     }
   }
 

@@ -7,7 +7,6 @@ import 'package:provider/provider.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
-import '../services/memory_helper.dart';
 import '../services/prompt_builder.dart';
 import '../services/vision_payload.dart';
 import '../services/settings_resolver.dart';
@@ -964,6 +963,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   Future<void> _streamReply(AppState state, ChatGroup g, Character character, String senderCharId,
       {ChatMessage? replacing}) async {
     if (_streaming || !mounted) return;
+    var memoryEligible = false;
     final provider = _providerFor(character, state);
     if (provider == null) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('请检查 ${character.name} 的接口设置')));
@@ -1117,6 +1117,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         createdAt: DateTime.now().millisecondsSinceEpoch,
       );
       await state.insertMessage(asst);
+      memoryEligible = errText == null && finalText.isNotEmpty;
       if (mounted) {
         setState(() {
           _messages.insert(0, asst); // 最新在前
@@ -1136,126 +1137,31 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     // 自动长记忆：按"角色回复条数"计数（查库，不受窗口加载影响）
     final every = g.autoMemoryEvery > 0 ? g.autoMemoryEvery : state.settings.autoMemoryEvery;
     final turns = await state.countAssistantForGroup(g.id);
-    if (every > 0 && turns > 0 && turns % every == 0 && state.settings.memoryEnabled) {
+    if (mounted && memoryEligible && every > 0 && turns > 0 && turns % every == 0 && state.settings.memoryEnabled) {
       _autoMemory(state, g);
     }
   }
 
   Future<void> _autoMemory(AppState state, ChatGroup g) async {
-    final provider = _groupProvider(state);
-    if (provider == null) return;
-    final history = PromptBuilder.conversationHistory(_messages);
+    final every = g.autoMemoryEvery > 0 ? g.autoMemoryEvery : state.settings.autoMemoryEvery;
+    final history = _messages.where((m) => m.role == 'assistant' || m.role == 'user')
+        .take((every * 2 + 2).clamp(8, 100)).toList().reversed.toList();
     if (history.isEmpty) return;
-    final tail = history.length > 8 ? history.sublist(history.length - 8) : history;
-    // 整理成一段文本，避免模型把它当成对话续写
-    final transcript = MemoryHelper.buildTranscript(
-      tail.map((m) {
-        final who = m.role == 'user'
-            ? (m.senderCharacterId != null ? (_members[m.senderCharacterId]?.name ?? '我') : '我')
-            : (_members[m.senderCharacterId]?.name ?? '角色');
-        return (who, m.content);
-      }).toList(),
-    );
-    try {
-      final groupWhole = g.memoryMode == 'whole';
-      if (groupWhole) {
-        final t = (await ApiClient().completeChat(
-          baseUrl: provider.baseUrl,
-          apiKey: provider.apiKey,
-          model: _groupModel(provider),
-          messages: MemoryHelper.buildMessages(transcript),
-          temperature: 0.3,
-        )).trim();
-        if (MemoryHelper.isValid(t)) {
-          await state.addMemory(MemoryItem(
-            id: DateTime.now().microsecondsSinceEpoch.toString(),
-            characterId: 'group_${g.id}',
-            content: MemoryHelper.clean(t),
-          ));
-        }
-        return;
+    final targets = <(String, String?)>[
+      if (g.memoryMode == 'whole') ('group_${g.id}', null)
+      else for (final c in _members.values)
+        if (resolveGroupMember(state.settings, g, c).memoryEnabled)
+          (state.groupMemoryOwner(g, c), c.id),
+    ];
+    for (final (owner, characterId) in targets) {
+      final ai = state.memoryAI(owner, groupId: g.id, characterId: characterId);
+      if (ai == null) continue;
+      try {
+        await state.extractMemory(ai, history);
+      } catch (_) {
+        // One member's failure must not block the rest of the group.
       }
-      // 独立记忆只为未关闭记忆的角色生成。
-      final members = _members.values.where((m) => resolveGroupMember(state.settings, g, m).memoryEnabled).toList();
-      if (members.isEmpty) return;
-      final names = members.map((m) => m.name).join('、');
-      final prompt = '你是记忆整理助手。下面是群聊记录。请分别以每个角色的**第一人称视角**'
-          '各写一条该角色值得记住的关键信息（只写该角色自己关心的：与玩家的关系、约定、'
-          '自己承诺过的事、自己在乎的偏好等），不要写其他角色的视角。\n'
-          '角色列表：$names\n'
-          '严格只输出 JSON 对象，格式：{"角色名": "该角色的记忆条目"}，不要其他文字。\n\n'
-          '对话记录：\n$transcript';
-      final raw = (await ApiClient().completeChat(
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
-        model: _groupModel(provider),
-        messages: [
-          {'role': 'user', 'content': prompt},
-        ],
-        temperature: 0.4,
-      )).trim();
-      final map = _parseJsonMap(raw);
-      var saved = 0;
-      for (final m in members) {
-        final text = map[m.name]?.toString().trim();
-        if (text == null || text.isEmpty) continue;
-        await state.addMemory(MemoryItem(
-          id: '${DateTime.now().microsecondsSinceEpoch}_${m.id}',
-          // separate=群内独立；synced=与私聊共用角色记忆
-          characterId: state.groupMemoryOwner(g, m),
-          content: text,
-        ));
-        saved++;
-      }
-      // 兜底：模型没返回可解析的 JSON 时，逐个角色单独提炼（各自视角）
-      if (saved == 0) {
-        for (final m in members) {
-          try {
-            final one = (await ApiClient().completeChat(
-              baseUrl: provider.baseUrl,
-              apiKey: provider.apiKey,
-              model: _groupModel(provider),
-              messages: [
-                {
-                  'role': 'user',
-                  'content': '你是「${m.name}」。请从你自己的第一人称视角，'
-                      '从下面的群聊记录里提炼 1 条你值得记住的信息（只写你关心的），'
-                      '只输出记忆内容本身。\n\n对话记录：\n$transcript',
-                },
-              ],
-              temperature: 0.3,
-            )).trim();
-            if (MemoryHelper.isValid(one)) {
-              await state.addMemory(MemoryItem(
-                id: '${DateTime.now().microsecondsSinceEpoch}_${m.id}',
-                characterId: state.groupMemoryOwner(g, m),
-                content: MemoryHelper.clean(one),
-              ));
-            }
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
-  }
-
-  /// 从模型输出里解析出 {角色名: 记忆} 的 JSON（容忍 ``` 代码块与多余文字）。
-  Map<String, dynamic> _parseJsonMap(String raw) {
-    var t = raw.trim();
-    if (t.startsWith('```')) {
-      final i = t.indexOf('\n');
-      if (i >= 0) t = t.substring(i + 1);
-      final j = t.lastIndexOf('```');
-      if (j >= 0) t = t.substring(0, j);
-      t = t.trim();
     }
-    final start = t.indexOf('{');
-    final end = t.lastIndexOf('}');
-    if (start >= 0 && end > start) t = t.substring(start, end + 1);
-    try {
-      final v = jsonDecode(t);
-      if (v is Map) return Map<String, dynamic>.from(v);
-    } catch (_) {}
-    return {};
   }
 
   /// 回到底部（最新一条）
@@ -1401,6 +1307,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
               builder: (_) => MemoryScreen(
                   characterId: state.groupMemoryOwner(g, c),
                   historyGroupId: g.id,
+                  perspectiveCharacterId: c.id,
                   memoryModeLabel: _memoryModeLabel(g.memoryMode))));
       if (mounted) setState(() {});
     }
@@ -1489,7 +1396,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
               } else if (v == 'memory') {
                 if (g.memoryMode == 'whole') {
                   await Navigator.push(context,
-                      MaterialPageRoute(builder: (_) => MemoryScreen(characterId: 'group_${g.id}', memoryModeLabel: _memoryModeLabel(g.memoryMode))));
+                      MaterialPageRoute(builder: (_) => MemoryScreen(characterId: 'group_${g.id}', historyGroupId: g.id, memoryModeLabel: _memoryModeLabel(g.memoryMode))));
                   if (mounted) setState(() {});
                 } else {
                   _showMemberMemoryPicker(state, g);
