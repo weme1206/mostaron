@@ -1,7 +1,11 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
+
 import '../models/models.dart';
 import 'memory_helper.dart';
+
+part 'memory_planner.dart';
 
 const List<String> _labels = ['用户', '玩家'];
 
@@ -27,8 +31,12 @@ class MemoryReview {
   final List<MemoryItem> before;
   final List<MemoryItem> after;
   final List<MemoryChange> changes;
+
   /// True when the merge step failed and only the per-entry rewrites were kept.
   final bool mergeFallback;
+  ReviewStats? stats;
+  Map<String, String> stamps = {};
+  String action = 'AI 整理';
 
   MemoryReview(
     this.owner,
@@ -47,8 +55,8 @@ class MemoryReview {
     required bool Function() cancelled,
     required void Function(int done, int total) onProgress,
   }) async {
-    final protected = before.where((m) => m.pinned).toList();
-    final editable = before.where((m) => !m.pinned).toList();
+    final protected = before.where((m) => m.protected).toList();
+    final editable = before.where((m) => !m.protected).toList();
     final drafts = <MemoryChange>[];
     final exact = <String, MemoryChange>{};
     final batch = <MemoryItem>[];
@@ -89,11 +97,14 @@ class MemoryReview {
               for (final e in pending.entries)
                 {
                   'id': e.key,
-                  '记录时间': memoryTime(e.value.source.createdAt),
+                  if (e.value.source.eventAt == null)
+                    '记录时间': memoryTime(e.value.source.createdAt)
+                  else
+                    '剧情时间': memoryTime(e.value.source.time),
                   '原文': e.value.source.content,
                 },
             ],
-            '只读置顶': memoryContext(protected),
+            '只读置顶': memoryContext(protected.where((m) => m.pinned).toList()),
           },
         );
         final texts = await _rewrite(
@@ -136,7 +147,10 @@ class MemoryReview {
             for (final e in rows.entries)
               {
                 'id': e.key,
-                '记录时间': memoryTime(e.value.source.createdAt),
+                if (e.value.source.eventAt == null)
+                  '记录时间': memoryTime(e.value.source.createdAt)
+                else
+                  '剧情时间': memoryTime(e.value.source.time),
                 '内容': e.value.text,
               },
           ],
@@ -144,11 +158,14 @@ class MemoryReview {
             for (final e in candidates.entries)
               {
                 'id': e.key,
-                '记录时间': memoryTime(e.value.result.createdAt),
+                if (e.value.result.eventAt == null)
+                  '记录时间': memoryTime(e.value.result.createdAt)
+                else
+                  '剧情时间': memoryTime(e.value.result.time),
                 '内容': e.value.result.content,
               },
           ],
-          '只读置顶': memoryContext(protected),
+          '只读置顶': memoryContext(protected.where((m) => m.pinned).toList()),
         },
       );
       List<_Proposal>? merged;
@@ -173,7 +190,7 @@ class MemoryReview {
         for (final p in merged) {
           final prior = p.prior;
           if (prior == null) continue;
-          exact.remove(memoryKey(prior.result.content));
+          exact.remove(_exactKey(prior.result, prior.result.content));
           drafts.remove(prior);
         }
         final covered = <String>{};
@@ -349,19 +366,24 @@ List<_Proposal> _parseMerge(
     }
     final ref = v['ref'];
     if (ref != null &&
-        (ref is! String ||
-            !candidates.containsKey(ref) ||
-            !refs.add(ref))) {
+        (ref is! String || !candidates.containsKey(ref) || !refs.add(ref))) {
       throw const FormatException('候选编号重复或无效');
     }
     final other = candidates[ref];
     if (other != null) sources.addAll(other.sources);
+    if (sources.map((m) => m.eventAt).toSet().length > 1) continue;
     final conflict =
         v['conflict'] == true ||
         sources.any((m) => m.content.contains(conflictTag)) ||
         other?.result.content.contains(conflictTag) == true;
-    final finalText = conflict && !text.contains(conflictTag)
-        ? '$conflictTag$text'
+    // Preserve both statements even if a model drops a side of the conflict.
+    final originals = sources
+        .map((m) => m.content.replaceFirst(conflictTag, ''))
+        .toSet();
+    final finalText = conflict
+        ? (originals.every(text.contains)
+              ? (text.contains(conflictTag) ? text : '$conflictTag$text')
+              : '$conflictTag${originals.join("\n")}')
         : text;
     // Already-voiced entries must stay unchanged unless a conflict is marked.
     if (listed.length == 1 &&
@@ -382,7 +404,7 @@ void _addDraft(
   List<MemoryItem> sources,
   String text,
 ) {
-  final key = memoryKey(text);
+  final key = _exactKey(sources.first, text);
   final duplicate = exact[key];
   final all = [...sources];
   if (duplicate != null) {
@@ -421,7 +443,13 @@ class MemoryChange {
   final List<MemoryItem> sources;
   final MemoryItem result;
   final bool skipped;
-  MemoryChange(this.sources, this.result, {this.skipped = false});
+  final bool caution;
+  MemoryChange(
+    this.sources,
+    this.result, {
+    this.skipped = false,
+    this.caution = false,
+  });
 
   factory MemoryChange.rewrite(List<MemoryItem> sources, String text) {
     sources.sort(_byTime);
@@ -436,6 +464,9 @@ class MemoryChange {
               content: text,
               // Keep the latest source timestamp so deleting a later chat segment cannot leave its facts behind.
               createdAt: sources.last.createdAt,
+              eventAt: first.eventAt,
+              originalEventAt: first.originalEventAt,
+              origin: 'merged',
               summaryOf: {
                 for (final m in sources) ...[m.id, ...m.summaryOf],
               }.where((id) => id != first.id).toList(),

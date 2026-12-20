@@ -593,10 +593,27 @@ class MemoryItem {
   final String id;
   final String? characterId;
   final String content;
-  bool pinned;
+  final bool pinned;
+  final bool locked;
+  final int? eventAt;
+  final int? originalEventAt;
+  final int? updatedAt;
+  final String origin;
+  int get time => eventAt ?? createdAt;
+  bool get protected => pinned || locked;
+  String get sourceName => switch (origin) {
+    'manual' => '手动',
+    'ai' => 'AI 生成',
+    'summary' => '自动压缩',
+    'merged' => '合并',
+    _ => '旧版',
+  };
+
   final int createdAt;
+
   /// normal=普通记忆；summary=压缩后的摘要记忆
   final String kind;
+
   /// 摘要记忆的来源记忆 id（用于追溯/避免重复压缩）
   final List<String> summaryOf;
 
@@ -606,6 +623,11 @@ class MemoryItem {
     required this.content,
     this.pinned = false,
     this.createdAt = 0,
+    this.locked = false,
+    this.eventAt,
+    this.originalEventAt,
+    this.updatedAt,
+    this.origin = 'legacy',
     this.kind = 'normal',
     this.summaryOf = const [],
   });
@@ -613,34 +635,67 @@ class MemoryItem {
   bool get isSummary => kind == 'summary';
 
   Map<String, dynamic> toMap() => {
-        'id': id,
-        'character_id': characterId,
-        'content': content,
-        'pinned': pinned ? 1 : 0,
-        'created_at': createdAt,
-        'kind': kind,
-        'summary_of': summaryOf.isEmpty ? null : jsonEncode(summaryOf),
-      };
+    'id': id,
+    'character_id': characterId,
+    'content': content,
+    'pinned': pinned ? 1 : 0,
+    'created_at': createdAt,
+    if (locked) 'locked': 1,
+    if (eventAt != null) 'event_at': eventAt,
+    if (originalEventAt != null) 'original_event_at': originalEventAt,
+    if (updatedAt != null) 'updated_at': updatedAt,
+    if (origin != 'legacy') 'origin': origin,
+    'kind': kind,
+    'summary_of': summaryOf.isEmpty ? null : jsonEncode(summaryOf),
+  };
 
   factory MemoryItem.fromMap(Map<String, dynamic> m) => MemoryItem(
-        id: m['id'] as String,
-        characterId: m['character_id'] as String?,
-        content: m['content'] as String? ?? '',
-        pinned: (m['pinned'] as int? ?? 0) == 1,
-        createdAt: m['created_at'] as int? ?? 0,
-        kind: m['kind'] as String? ?? 'normal',
-        summaryOf: _decodeList(m['summary_of']),
-      );
+    id: m['id'] as String,
+    characterId: m['character_id'] as String?,
+    content: m['content'] as String? ?? '',
+    pinned: (m['pinned'] as int? ?? 0) == 1,
+    createdAt: m['created_at'] as int? ?? 0,
+    locked: m['locked'] == 1,
+    eventAt: m['event_at'] as int?,
+    originalEventAt: m['original_event_at'] as int?,
+    updatedAt: m['updated_at'] as int?,
+    origin: m['origin'] as String? ?? 'legacy',
+    kind: m['kind'] as String? ?? 'normal',
+    summaryOf: _decodeList(m['summary_of']),
+  );
 
-  MemoryItem copyWith({String? content, bool? pinned, String? kind, List<String>? summaryOf}) => MemoryItem(
-        id: id,
-        characterId: characterId,
-        content: content ?? this.content,
-        pinned: pinned ?? this.pinned,
-        createdAt: createdAt,
-        kind: kind ?? this.kind,
-        summaryOf: summaryOf ?? this.summaryOf,
-      );
+  MemoryItem copyWith({
+    String? id,
+    String? content,
+    bool? pinned,
+    bool? locked,
+    int? eventAt,
+    bool resetEvent = false,
+    int? updatedAt,
+    String? origin,
+    String? kind,
+    List<String>? summaryOf,
+  }) => MemoryItem(
+    id: id ?? this.id,
+    characterId: characterId,
+    content: content ?? this.content,
+    pinned: pinned ?? this.pinned,
+    createdAt: createdAt,
+    locked: locked ?? this.locked,
+    eventAt: resetEvent ? null : eventAt ?? this.eventAt,
+    originalEventAt: originalEventAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+    origin: origin ?? this.origin,
+    kind: kind ?? this.kind,
+    summaryOf: summaryOf ?? this.summaryOf,
+  );
+}
+
+class MemoryVersion {
+  final MemoryItem item;
+  final String action;
+  final int savedAt;
+  MemoryVersion(this.item, this.action, this.savedAt);
 }
 
 // ---------------- Worldbook ----------------

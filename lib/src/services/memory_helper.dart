@@ -6,7 +6,7 @@ import 'api_client.dart';
 import 'settings_resolver.dart';
 
 String memoryTime(int ms) {
-  if (ms <= 0 || ms > 8640000000000000) return '时间未知';
+  if (ms == 0 || ms.abs() > 8640000000000000) return '时间未知';
   return DateTime.fromMillisecondsSinceEpoch(ms).toString().split('.').first;
 }
 
@@ -132,8 +132,9 @@ class MemoryLens {
       ),
     );
     final values = decodeMemoryArray(raw);
-    if (values.length > 3 || values.any((e) => e is! String))
+    if (values.length > 3 || values.any((e) => e is! String)) {
       throw const FormatException();
+    }
     final seen = <String>{
       for (final m in prior) ...[
         memoryKey(m.content),
@@ -154,10 +155,10 @@ List<String> memoryContext(List<MemoryItem> items) {
   final chosen = {
     ...sorted.where((m) => m.pinned).take(6),
     ...sorted.take(10),
-  }.toList()..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  }.toList()..sort((a, b) => a.time.compareTo(b.time));
   return [
     for (final m in chosen)
-      '[${memoryTime(m.createdAt)}] ${_limit(m.content, 280)}',
+      '[${m.eventAt == null ? "记录" : "剧情"} ${memoryTime(m.time)}] ${_limit(m.content, 280)}',
   ];
 }
 
@@ -193,7 +194,7 @@ class MemoryAI {
   final ProviderConfig provider;
   final String model;
   MemoryAI(this.lens, this.provider, this.model);
-  Future<String> call(List<Map<String, dynamic>> messages) async {
+  Future<String> call(List<Map<String, dynamic>> messages, {void Function(int)? onUsage}) async {
     final client = ApiClient();
     try {
       final answer = await client.completeChatFull(
@@ -204,6 +205,7 @@ class MemoryAI {
         temperature: 0.2,
         useReasoningFallback: false,
         requireComplete: true,
+        onUsage: onUsage,
       );
       return answer.content;
     } finally {

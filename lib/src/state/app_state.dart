@@ -380,20 +380,58 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<MemoryReview?> prepareMemoryReview(MemoryAI ai, {
+  Future<MemoryReview?> prepareMemoryReview(
+    MemoryAI ai, {
     required bool Function() cancelled,
     required void Function(int, int) onProgress,
     MemoryCall? complete,
-  }) async {
-    final owner = ai.lens.owner;
+    ReviewMode mode = ReviewMode.deep,
+    Set<String>? selected,
+  }) => _prepareReview(
+    MemoryPlanner(ai.lens.owner, ai, mode, selected),
+    cancelled,
+    onProgress,
+    complete,
+  );
+
+  Future<MemoryReview?> localReview(
+    String owner,
+    Set<String>? selected,
+    bool Function() cancelled,
+    void Function(int, int) progress,
+  ) => _prepareReview(
+    MemoryPlanner(owner, null, ReviewMode.fast, selected),
+    cancelled,
+    progress,
+    null,
+  );
+
+  Future<MemoryReview?> _prepareReview(
+    MemoryPlanner planner,
+    bool Function() cancelled,
+    void Function(int, int) onProgress,
+    MemoryCall? complete,
+  ) async {
+    final owner = planner.owner;
     if (!_reviewing.add(owner)) throw StateError('正在整理这份记忆');
     final token = _uid();
     var keep = false;
     try {
       final before = await _db.prepareMemoryBackup(owner, token);
-      if (before.every((m) => m.pinned)) return null;
-      final review = await MemoryReview.prepare(ai.lens, token, before, complete ?? ai.call,
-          cancelled: cancelled, onProgress: onProgress);
+      if (before.every(
+        (m) =>
+            m.protected ||
+            (planner.selected != null && !planner.selected!.contains(m.id)),
+      ))
+        return null;
+      final review = await planner.prepare(
+        token,
+        before,
+        await _db.memoryStamps(owner),
+        complete: complete,
+        cancelled: cancelled,
+        onProgress: onProgress,
+      );
       keep = true;
       return review;
     } finally {
@@ -401,6 +439,43 @@ class AppState extends ChangeNotifier {
         _reviewing.remove(owner);
         await _db.discardMemoryDraft(owner, token);
       }
+    }
+  }
+
+  Future<Map<String, String>> reviewStamps(String owner) =>
+      _db.memoryStamps(owner);
+  Future<List<MemoryVersion>> memoryHistory(String id) => _db.history(id);
+  Future<bool> editMemories(
+    List<MemoryItem> before,
+    List<MemoryItem> after,
+    String action,
+  ) => _db.editMemories(before, after, action);
+
+  Future<bool> mergeManually(
+    String owner,
+    List<MemoryItem> originals,
+    MemoryItem result,
+  ) async {
+    if (originals.length < 2 ||
+        originals.any((m) => m.protected || m.characterId != owner) ||
+        !_reviewing.add(owner))
+      return false;
+    final token = _uid();
+    try {
+      final before = await _db.prepareMemoryBackup(owner, token);
+      final ids = originals.map((m) => m.id).toSet();
+      if (!ids.contains(result.id) ||
+          originals.any(
+            (o) => !before.any((m) => mapEquals(o.toMap(), m.toMap())),
+          ))
+        return false;
+      return await _db.applyMemoryReview(owner, token, [
+        ...before.where((m) => !ids.contains(m.id)),
+        result.copyWith(updatedAt: DateTime.now().millisecondsSinceEpoch),
+      ], action: '手动合并');
+    } finally {
+      _reviewing.remove(owner);
+      await _db.discardMemoryDraft(owner, token);
     }
   }
 
@@ -412,14 +487,28 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<bool> applyMemoryReview(MemoryReview review, {List<MemoryItem>? selected}) =>
-      _db.applyMemoryReview(review.owner, review.token, selected ?? review.after);
-  Future<int?> memoryRollbackTime(String owner) => _db.memoryRollbackTime(owner);
-  Future<bool> rollbackMemoryReview(String owner) => _db.rollbackMemoryReview(owner);
+  Future<bool> applyMemoryReview(
+    MemoryReview review, {
+    List<MemoryItem>? selected,
+  }) => _db.applyMemoryReview(
+    review.owner,
+    review.token,
+    selected ?? review.after,
+    action: review.action,
+    stamps: {
+      for (final m in selected ?? review.after)
+        if (review.stamps.containsKey(m.id) && review.after.contains(m))
+          m.id: review.stamps[m.id]!,
+    },
+  );
+  Future<int?> memoryRollbackTime(String owner) =>
+      _db.memoryRollbackTime(owner);
+  Future<bool> rollbackMemoryReview(String owner) =>
+      _db.rollbackMemoryReview(owner);
 
   Future<void> addMemory(MemoryItem m) async {
     await _db.upsertMemory(m);
-    if (!m.pinned) await _scheduleCompression(m.characterId);
+    if (!m.protected) await _scheduleCompression(m.characterId);
   }
 
   Future<void> _scheduleCompression(String? owner, {MemoryAI? ai}) async {
@@ -431,14 +520,14 @@ class AppState extends ChangeNotifier {
   ///   compressCount = floor(非置顶记忆数 × 压缩数量比)
   ///   keepCount     = floor(compressCount × (1 − 压缩比例))
   ///   keepCount == 0 → 直接删除这批记忆
-  /// 置顶记忆永不参与压缩。
+  /// 置顶、锁定及指定剧情时间的记忆不参与自动压缩。
   Future<void> _maybeCompressMemories(String? ownerId, int limit, {MemoryAI? ai}) async {
     final key = ownerId ?? '__global__';
     if (_compressing.contains(key) || _reviewing.contains(key)) return;
     _compressing.add(key);
     try {
       final all = await _db.getMemories(ownerId);
-      final nonPinned = all.where((m) => !m.pinned).toList();
+      final nonPinned = all.where((m) => !m.protected && m.eventAt==null).toList();
       if (nonPinned.length < limit) return;
 
       final countRatio = settings.memoryCompressCountRatio.clamp(0.1, 1.0);
@@ -463,11 +552,11 @@ class AppState extends ChangeNotifier {
       ));
       final lines = decodeMemoryArray(raw);
       if (_reviewing.contains(key) || lines.isEmpty || lines.length > keepCount ||
-          lines.any((line) => line is! String || !validMemory(line))) return;
+          lines.any((line) => line is! String || !validMemory(line))) {return;}
       final ids = {for (final m in targets) ...[m.id, ...m.summaryOf]}.toList();
       final items = [for (final (i, text) in lines.cast<String>().indexed) MemoryItem(
         id: '${_uid()}_s$i', characterId: ownerId, content: text.trim(),
-        createdAt: targets.last.createdAt, kind: 'summary', summaryOf: ids,
+        createdAt: targets.last.createdAt, kind: 'summary', origin:'summary', updatedAt:DateTime.now().millisecondsSinceEpoch, summaryOf: ids,
       )];
       await _db.compressMemoryRows(ownerId, targets, items);
     } catch (_) {

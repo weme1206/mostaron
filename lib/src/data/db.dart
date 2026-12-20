@@ -15,7 +15,7 @@ class AppDatabase {
   /// 使用同一套建表逻辑的独立数据库，供回归测试使用。
   AppDatabase.withDatabaseFactory(DatabaseFactory factory, String path) {
     _init = factory.openDatabase(path, options: OpenDatabaseOptions(
-      version: 11,
+      version: 12,
       onCreate: (db, _) => _createTables(db),
       onUpgrade: _upgrade,
     ));
@@ -50,7 +50,7 @@ class AppDatabase {
     }
     return openDatabase(
       path,
-      version: 11,
+      version: 12,
       onCreate: (db, v) async {
         await _createTables(db);
       },
@@ -117,6 +117,47 @@ class AppDatabase {
     await db.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)');
     await _createIndexes(db);
     await _createMemoryBackups(db);
+    await _memoryV12(db);
+  }
+
+  Future<void> _memoryV12(Database db) async {
+    for (final field in [
+      'event_at INTEGER',
+      'original_event_at INTEGER',
+      'updated_at INTEGER',
+      'locked INTEGER DEFAULT 0',
+      'origin TEXT',
+    ]) {
+      await db.execute('ALTER TABLE memories ADD COLUMN $field');
+    }
+    // Legacy manual IDs used epoch microseconds. Never guess for foreign IDs.
+    await db.execute("""
+      UPDATE memories SET created_at = CAST(id AS INTEGER) / 1000, origin='manual'
+      WHERE created_at=0 AND length(id)=16 AND id NOT GLOB '*[^0-9]*'
+        AND CAST(id AS INTEGER) BETWEEN 1000000000000000 AND 4102444800000000
+    """);
+    await db.execute(
+      """CREATE TABLE memory_history(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, memory_id TEXT NOT NULL,
+      saved_at INTEGER NOT NULL, action TEXT NOT NULL, snapshot TEXT NOT NULL)""",
+    );
+    await db.execute(
+      'CREATE INDEX history_memory ON memory_history(memory_id, seq)',
+    );
+    await db.execute(
+      'CREATE TABLE memory_cache(memory_id TEXT PRIMARY KEY, stamp TEXT NOT NULL)',
+    );
+    await db.execute(
+      """CREATE TRIGGER purge_memory AFTER DELETE ON memories BEGIN
+      DELETE FROM memory_history WHERE memory_id=OLD.id;
+      DELETE FROM memory_cache WHERE memory_id=OLD.id;
+    END""",
+    );
+    await db.execute(
+      """CREATE TRIGGER invalidate_memory AFTER UPDATE ON memories BEGIN
+      DELETE FROM memory_cache WHERE memory_id=OLD.id;
+    END""",
+    );
   }
 
   Future<void> _createMemoryBackups(Database db) => db.execute('''
@@ -268,6 +309,7 @@ class AppDatabase {
       } catch (_) {}
     }
     if (oldV < 11) await _createMemoryBackups(db);
+    if (oldV < 12) await _memoryV12(db);
     if (oldV < 10) {
       // 性能：长会话下的消息/记忆查询索引
       await _createIndexes(db);
@@ -384,6 +426,7 @@ class AppDatabase {
           'pinned': m['pinned'],
           'created_at': m['created_at'],
           'kind': m['kind'],
+          for (final k in ['event_at','original_event_at','updated_at','locked','origin']) k: m[k],
           // summary_of 指向原记忆 id，克隆后已失效，故意不复制
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
@@ -420,6 +463,7 @@ class AppDatabase {
           'pinned': m['pinned'],
           'created_at': m['created_at'],
           'kind': m['kind'],
+          for (final k in ['event_at','original_event_at','updated_at','locked','origin']) k: m[k],
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
       // 角色独立记忆（separate 模式存于 group_<id>_char_<cid>）
@@ -436,6 +480,7 @@ class AppDatabase {
           'pinned': m['pinned'],
           'created_at': m['created_at'],
           'kind': m['kind'],
+          for (final k in ['event_at','original_event_at','updated_at','locked','origin']) k: m[k],
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
     });
@@ -698,7 +743,7 @@ class AppDatabase {
         await txn.delete('memories', where: 'character_id = ?', whereArgs: [ownerId]);
       } else {
         await txn.delete('memories',
-            where: 'character_id = ? AND created_at >= ? AND pinned = 0',
+            where: 'character_id = ? AND created_at >= ? AND pinned = 0 AND COALESCE(locked,0)=0',
             whereArgs: [ownerId, fromMs]);
       }
       await txn.delete('memory_backups', where: 'owner = ?', whereArgs: [ownerId]);
@@ -812,7 +857,13 @@ class AppDatabase {
     });
   }
 
-  Future<bool> applyMemoryReview(String owner, String token, List<MemoryItem> after) async {
+  Future<bool> applyMemoryReview(
+    String owner,
+    String token,
+    List<MemoryItem> after, {
+    Map<String, String> stamps = const {},
+    String action = 'AI 整理',
+  }) async {
     final d = await db;
     return d.transaction((txn) async {
       final draft = await _memoryBackup(txn, owner, 'draft');
@@ -823,18 +874,63 @@ class AppDatabase {
       if (_snapshot(current) != payload['before']) return false;
       final originals = {for (final m in current) m.id: m};
       final results = {for (final m in after) m.id: m};
-      if (results.length != after.length || after.isEmpty ||
-          after.any((m) => m.characterId != owner || !originals.containsKey(m.id)) ||
-          current.where((m) => m.pinned).any((m) => !_sameMemory(m, results[m.id]))) return false;
-      final changed = current.where((m) => !_sameMemory(m, results[m.id])).toList();
-      if (changed.isEmpty) return false;
-      final replacements = changed.map((m) => results[m.id]).nonNulls.toList();
-      await txn.insert('memory_backups', {
-        'owner': owner, 'slot': 'rollback', 'saved_at': DateTime.now().millisecondsSinceEpoch,
-        'snapshot': jsonEncode({'before': _snapshot(changed), 'after': _snapshot(replacements)}),
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-      await _replaceMemoryRows(txn, changed, replacements);
-      await txn.delete('memory_backups', where: 'owner = ? AND slot = ?', whereArgs: [owner, 'draft']);
+      if (results.length != after.length ||
+          after.isEmpty ||
+          after.any(
+            (m) => m.characterId != owner || !originals.containsKey(m.id),
+          ) ||
+          current
+              .where((m) => m.protected)
+              .any((m) => !_sameMemory(m, results[m.id]))) {
+        return false;
+      }
+      final changed = current
+          .where((m) => !_sameMemory(m, results[m.id]))
+          .toList();
+      if (changed.isEmpty && stamps.isEmpty) return false;
+      if (changed.isNotEmpty) {
+        final replacements = changed
+            .map((m) => results[m.id])
+            .nonNulls
+            .toList();
+        final removed = {
+          for (final m in changed)
+            if (!results.containsKey(m.id)) m.id,
+        };
+        final revisions = <Map<String, Object?>>[];
+        if (removed.isNotEmpty) {
+          final rows = await txn.rawQuery(
+            'SELECT memory_id, saved_at, action, snapshot FROM memory_history JOIN memories ON memories.id=memory_id WHERE character_id=? ORDER BY seq',
+            [owner],
+          );
+          revisions.addAll(rows.where((r) => removed.contains(r['memory_id'])));
+        }
+        await txn.insert('memory_backups', {
+          'owner': owner,
+          'slot': 'rollback',
+          'saved_at': DateTime.now().millisecondsSinceEpoch,
+          'snapshot': jsonEncode({
+            'before': _snapshot(changed),
+            'after': _snapshot(replacements),
+            'history': revisions,
+          }),
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+        await _replaceMemoryRows(txn, changed, replacements, action);
+      }
+      final cache = txn.batch();
+      for (final e in stamps.entries) {
+        if (results.containsKey(e.key))
+          cache.insert('memory_cache', {
+            'memory_id': e.key,
+            'stamp': e.value,
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await cache.commit(noResult: true);
+      await txn.delete(
+        'memory_backups',
+        where: 'owner = ? AND slot = ?',
+        whereArgs: [owner, 'draft'],
+      );
       return true;
     });
   }
@@ -852,37 +948,208 @@ class AppDatabase {
       final before = _decodeMemories(payload['before'] as String);
       final after = _decodeMemories(payload['after'] as String);
       final results = {for (final m in after) m.id: m};
-      final current = {for (final m in await _readMemories(txn, owner)) m.id: m};
-      if (before.any((m) => !_sameMemory(current[m.id], results[m.id]))) return false;
+      final current = {
+        for (final m in await _readMemories(txn, owner)) m.id: m,
+      };
+      if (before.any((m) => !_sameMemory(current[m.id], results[m.id])))
+        return false;
       for (final m in before) {
-        if (!current.containsKey(m.id) && (await txn.query('memories', where: 'id = ?', whereArgs: [m.id], limit: 1)).isNotEmpty) {
+        if (!current.containsKey(m.id) &&
+            (await txn.query(
+              'memories',
+              where: 'id = ?',
+              whereArgs: [m.id],
+              limit: 1,
+            )).isNotEmpty) {
           return false;
         }
       }
-      await _replaceMemoryRows(txn, after, before);
-      await txn.delete('memory_backups', where: 'owner = ? AND slot = ?', whereArgs: [owner, 'rollback']);
+      await _replaceMemoryRows(txn, after, before, '撤销整理');
+      final history = txn.batch();
+      for (final v in (payload['history'] as List? ?? const [])) {
+        history.insert('memory_history', Map<String, Object?>.from(v as Map));
+      }
+      await history.commit(noResult: true);
+      await txn.delete(
+        'memory_backups',
+        where: 'owner = ? AND slot = ?',
+        whereArgs: [owner, 'rollback'],
+      );
       return true;
     });
   }
 
-  Future<void> _replaceMemoryRows(Transaction txn, List<MemoryItem> before, List<MemoryItem> after) async {
+  Future<Map<String, String>> memoryStamps(String owner) async {
+    final rows = await (await db).rawQuery(
+      'SELECT memory_id, stamp FROM memory_cache JOIN memories ON id=memory_id WHERE character_id=?',
+      [owner],
+    );
+    return {
+      for (final row in rows)
+        row['memory_id'] as String: row['stamp'] as String,
+    };
+  }
+
+  Future<List<MemoryVersion>> history(String id) async {
+    final rows = await (await db).query(
+      'memory_history',
+      where: 'memory_id=?',
+      whereArgs: [id],
+      orderBy: 'seq DESC',
+      limit: 20,
+    );
+    return [
+      for (final r in rows)
+        MemoryVersion(
+          MemoryItem.fromMap(jsonDecode(r['snapshot'] as String)),
+          r['action'] as String,
+          r['saved_at'] as int,
+        ),
+    ];
+  }
+
+  // Update surviving rows in place. A real deletion also purges local revisions.
+  Future<void> _replaceMemoryRows(
+    Transaction txn,
+    List<MemoryItem> before,
+    List<MemoryItem> after,
+    String action,
+  ) async {
+    final old = {for (final m in before) m.id: m};
+    final kept = after.map((m) => m.id).toSet();
     final batch = txn.batch();
+    final now = DateTime.now().millisecondsSinceEpoch;
     for (final m in before) {
-      batch.delete('memories', where: 'id = ?', whereArgs: [m.id]);
+      if (!kept.contains(m.id))
+        batch.delete('memories', where: 'id=?', whereArgs: [m.id]);
     }
     for (final m in after) {
-      batch.insert('memories', m.toMap());
+      final prior = old[m.id];
+      if (prior == null) {
+        batch.insert('memories', m.toMap());
+      } else {
+        if (_sameMemory(prior, m)) continue;
+        batch.update(
+          'memories',
+          {
+            'event_at': null,
+            'original_event_at': null,
+            'locked': 0,
+            'origin': null,
+            'updated_at': null,
+            ...m.toMap(),
+          },
+          where: 'id=?',
+          whereArgs: [m.id],
+        );
+      }
+      final sources = m.summaryOf.isEmpty
+          ? [if (prior != null) prior]
+          : [
+              for (final source in before)
+                if (source.id == m.id ||
+                    (!kept.contains(source.id) &&
+                        m.summaryOf.contains(source.id)))
+                  source,
+            ];
+      if (sources.isEmpty) continue;
+      // For a new summary keep the facts it replaced. Existing rows keep their exact prior version.
+      final snapshot =
+          prior ??
+          m.copyWith(content: sources.map((s) => s.content).join('\n'));
+      batch.insert('memory_history', {
+        'memory_id': m.id,
+        'action': action,
+        'saved_at': now,
+        'snapshot': jsonEncode(snapshot.toMap()),
+      });
+      batch.rawDelete(
+        'DELETE FROM memory_history WHERE memory_id=? AND seq NOT IN (SELECT seq FROM memory_history WHERE memory_id=? ORDER BY seq DESC LIMIT 20)',
+        [m.id, m.id],
+      );
     }
     await batch.commit(noResult: true);
   }
 
-  Future<bool> compressMemoryRows(String? owner, List<MemoryItem> expected, List<MemoryItem> after) async {
+  Future<bool> editMemories(
+    List<MemoryItem> before,
+    List<MemoryItem> after,
+    String action,
+  ) async {
+    if (before.isEmpty) return false;
+    final owner = before.first.characterId;
+    final ids = before.map((m) => m.id).toSet();
+    if (ids.length != before.length ||
+        after.map((m) => m.id).toSet().length != after.length ||
+        after.any(
+          (m) =>
+              !ids.contains(m.id) ||
+              m.characterId != owner ||
+              m.content.trim().isEmpty,
+        )) {
+      return false;
+    }
+    final ok = await (await db).transaction((txn) async {
+      final current = {
+        for (final m in await _readMemories(txn, owner)) m.id: m,
+      };
+      if (before.any((m) => !_sameMemory(m, current[m.id]))) return false;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final saved = [
+        for (final m in after)
+          _sameMemory(current[m.id], m) ? m : m.copyWith(updatedAt: now),
+      ];
+      await _replaceMemoryRows(txn, before, saved, action);
+      if (after.length < before.length && owner != null) {
+        await _forgetBackups(txn, owner, ids);
+      }
+      return true;
+    });
+    if (ok && after.isEmpty) _memoryDataRevision++;
+    return ok;
+  }
+
+  Future<void> _forgetBackups(
+    Transaction txn,
+    String owner,
+    Set<String> ids,
+  ) async {
+    for (final row in await txn.query(
+      'memory_backups',
+      where: 'owner=?',
+      whereArgs: [owner],
+    )) {
+      final payload = jsonDecode(row['snapshot'] as String) as Map;
+      if (_decodeMemories(payload['before'] as String)
+          .any((m) => ids.contains(m.id))) {
+        await txn.delete(
+          'memory_backups',
+          where: 'owner=? AND slot=?',
+          whereArgs: [owner, row['slot']],
+        );
+      }
+    }
+  }
+
+  Future<bool> compressMemoryRows(
+    String? owner,
+    List<MemoryItem> expected,
+    List<MemoryItem> after,
+  ) async {
     if (expected.isEmpty) return false;
     final d = await db;
     return d.transaction((txn) async {
-      final current = {for (final m in await _readMemories(txn, owner)) m.id: m};
-      if (expected.any((m) => m.pinned || !_sameMemory(m, current[m.id]))) return false;
-      await _replaceMemoryRows(txn, expected, after);
+      final current = {
+        for (final m in await _readMemories(txn, owner)) m.id: m,
+      };
+      if (expected.any(
+        (m) =>
+            m.protected || m.eventAt != null || !_sameMemory(m, current[m.id]),
+      ))
+        return false;
+      await _replaceMemoryRows(txn, expected, after, '自动压缩');
+      if (owner != null)
+        await _forgetBackups(txn, owner, expected.map((m) => m.id).toSet());
       return true;
     });
   }
@@ -892,11 +1159,22 @@ class AppDatabase {
     return d.transaction((txn) async {
       if (dataRevision != _memoryDataRevision) return false;
       final existing = await _readMemories(txn, item.characterId);
-      final lines = item.content.split('\n').map(memoryKey).toSet();
-      final known = existing.expand((m) => [m.content, ...m.content.split('\n')]).map(memoryKey).toSet();
-      if (lines.every(known.contains)) return false;
-      final fresh = item.content.split('\n').where((line) => !known.contains(memoryKey(line))).join('\n');
-      await txn.insert('memories', item.copyWith(content: fresh).toMap());
+      final known = existing
+          .expand((m) => [m.content, ...m.content.split('\n')])
+          .map(memoryKey)
+          .toSet();
+      var count = 0;
+      for (final text in item.content.split('\n').map((s) => s.trim())) {
+        if (text.isEmpty || !known.add(memoryKey(text))) continue;
+        final fact = item.copyWith(
+          id: count == 0 ? item.id : '${item.id}_$count',
+          content: text,
+          origin: 'ai',
+        );
+        await txn.insert('memories', fact.toMap());
+        count++;
+      }
+      if (count == 0) return false;
       return true;
     });
   }
@@ -906,12 +1184,32 @@ class AppDatabase {
 
   Future<void> upsertMemory(MemoryItem m) async {
     final d = await db;
-    await d.insert('memories', m.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+    await d.transaction((txn) async {
+      final rows = await txn.query(
+        'memories',
+        where: 'id=?',
+        whereArgs: [m.id],
+      );
+      if (rows.isEmpty) {
+        await txn.insert('memories', m.toMap());
+      } else {
+        final old = MemoryItem.fromMap(rows.single);
+        if (old.characterId != m.characterId) throw StateError('记忆归属不符');
+        await _replaceMemoryRows(
+          txn,
+          [old],
+          [m.copyWith(updatedAt: DateTime.now().millisecondsSinceEpoch)],
+          '手动修改',
+        );
+      }
+    });
   }
 
   Future<void> deleteMemory(String id) async {
     final d = await db;
-    await d.delete('memories', where: 'id = ?', whereArgs: [id]);
+    final rows = await d.query('memories', where: 'id=?', whereArgs: [id]);
+    if (rows.isNotEmpty)
+      await editMemories([MemoryItem.fromMap(rows.first)], [], '删除');
   }
 
   /// 删除一批记忆（记忆压缩用，事务保证原子性）
@@ -1133,6 +1431,13 @@ class AppDatabase {
         for (final r in rows) {
           try {
             final row = Map<String, dynamic>.from(r as Map);
+            if(t=='memories' && row['created_at']==0) {
+              final id=row['id'];
+              if(id is String && RegExp(r'^[1-4]\d{15}$').hasMatch(id) && int.parse(id)<=4102444800000000){
+                row['created_at']=int.parse(id)~/1000;
+                row['origin']='manual';
+              }
+            }
             if (t == 'settings' && !providersIncluded && (row['key'] ?? '') == 'app') {
               final raw = row['value'];
               if (raw is String) {

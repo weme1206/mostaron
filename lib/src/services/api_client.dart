@@ -203,6 +203,7 @@ class ApiClient {
     int? maxTokens,
     bool useReasoningFallback = true,
     bool requireComplete = false,
+    void Function(int)? onUsage,
   }) async {
     final endpoint = buildEndpoint(baseUrl);
     final body = <String, dynamic>{
@@ -219,19 +220,37 @@ class ApiClient {
         ..body = jsonEncode(body);
       final resp = await _client
           .send(req)
-          .timeout(const Duration(seconds: 60), onTimeout: () => throw ApiException('请求超时（60 秒无响应）'));
-      final text = await resp.stream
-          .bytesToString()
-          .timeout(const Duration(seconds: 120), onTimeout: () => throw ApiException('响应超时（120 秒未收完）'));
+          .timeout(
+            const Duration(seconds: 60),
+            onTimeout: () => throw ApiException('请求超时（60 秒无响应）'),
+          );
+      final text = await resp.stream.bytesToString().timeout(
+        const Duration(seconds: 120),
+        onTimeout: () => throw ApiException('响应超时（120 秒未收完）'),
+      );
       if (resp.statusCode != 200) {
         throw ApiException('HTTP ${resp.statusCode}: ${_short(text)}');
       }
       final data = jsonDecode(text) as Map<String, dynamic>;
+      final usage = data['usage'];
+      if (usage is Map) {
+        final total = usage['total_tokens'];
+        final input = usage['prompt_tokens'];
+        final output = usage['completion_tokens'];
+        if (total is int && total > 0) {
+          onUsage?.call(total);
+        } else if (input is int && output is int) {
+          onUsage?.call(input + output);
+        }
+      }
       final choices = data['choices'];
       if (choices is List && choices.isNotEmpty) {
         final choice = choices[0] as Map<String, dynamic>;
         final finish = choice['finish_reason'];
-        if (requireComplete && finish != null && finish != 'stop' && finish != 'end_turn') {
+        if (requireComplete &&
+            finish != null &&
+            finish != 'stop' &&
+            finish != 'end_turn') {
           throw ApiException('模型未完整返回记忆');
         }
         final msg = choice['message'];
@@ -250,7 +269,9 @@ class ApiClient {
                 .split('\n')
                 .where((l) => l.trim().isNotEmpty)
                 .toList();
-            final tail = lines.length > 6 ? lines.sublist(lines.length - 6) : lines;
+            final tail = lines.length > 6
+                ? lines.sublist(lines.length - 6)
+                : lines;
             return ChatResult(tail.join('\n').trim(), reasoning);
           }
         }

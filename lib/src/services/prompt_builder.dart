@@ -1,4 +1,5 @@
 import '../models/models.dart';
+import 'memory_helper.dart' show memoryTime;
 import '../utils/attachment_text.dart';
 import '../utils/real_time.dart';
 import 'settings_resolver.dart';
@@ -148,7 +149,7 @@ class PromptBuilder {
     if (pinned.isEmpty) return '';
     final sb = StringBuffer();
     for (final m in pinned) {
-      sb.writeln('- ${m.content.trim()}');
+      sb.writeln(m.eventAt == null ? '- ${m.content.trim()}' : '- [剧情时间 ${memoryTime(m.time)}] ${m.content.trim()}');
     }
     return sb.toString();
   }
@@ -164,8 +165,9 @@ class PromptBuilder {
     if (list.isEmpty) return '';
     final recent = list.length > 8 ? list.sublist(list.length - 8) : list;
     final sb = StringBuffer();
+    recent.sort((a,b)=>a.time.compareTo(b.time));
     for (final m in recent) {
-      sb.writeln('- ${m.content.trim()}');
+      sb.writeln(m.eventAt == null ? '- ${m.content.trim()}' : '- [剧情时间 ${memoryTime(m.time)}] ${m.content.trim()}');
     }
     return sb.toString();
   }

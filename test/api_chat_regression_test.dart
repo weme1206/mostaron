@@ -39,4 +39,10 @@ void main() {
     expect(result.content, isEmpty);
     expect(result.reasoning, 'thinking');
   });
+  test('记忆费用读取接口实际用量', () async {
+    final api = mock('{"usage":{"total_tokens":234},"choices":[{"message":{"content":"[]"}}]}');
+    int? used;
+    await api.completeChatFull(baseUrl:url,apiKey:'',model:'mock',messages:const[],onUsage:(v)=>used=v);
+    expect(used,234);
+  });
 }
