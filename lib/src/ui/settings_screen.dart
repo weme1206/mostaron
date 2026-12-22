@@ -187,14 +187,17 @@ class _ProvidersSectionState extends State<ProvidersSection> {
                         icon: const Icon(Icons.list),
                         onPressed: () async {
                           final b = base.text.trim().isEmpty ? 'https://api.openai.com/v1' : base.text.trim();
+                          final client = ApiClient();
                           try {
-                            final models = await ApiClient().getModels(
+                            final models = await client.getModels(
                                 baseUrl: b, apiKey: key.text.trim());
+                            if (!d.mounted || ModalRoute.of(d)?.isCurrent != true) return;
                             if (models.isEmpty) {
                               ScaffoldMessenger.of(d).showSnackBar(const SnackBar(content: Text('未获取到模型')));
                               return;
                             }
                             final picked = await showModelPicker(d, models);
+                            if (!d.mounted) return;
                             if (picked != null && picked.isNotEmpty) {
                               fetchedModels = picked;
                               if (model.text.trim().isEmpty) {
@@ -206,7 +209,10 @@ class _ProvidersSectionState extends State<ProvidersSection> {
                               }
                             }
                           } catch (e) {
+                            if (!d.mounted) return;
                             ScaffoldMessenger.of(d).showSnackBar(SnackBar(content: Text('获取失败: $e')));
+                          } finally {
+                            client.close();
                           }
                         },
                       ),
@@ -216,12 +222,17 @@ class _ProvidersSectionState extends State<ProvidersSection> {
                     icon: const Icon(Icons.wifi_tethering),
                     label: const Text('测试连接'),
                     onPressed: () async {
+                      final client = ApiClient();
                       try {
-                        await ApiClient().testConnection(
+                        await client.testConnection(
                             baseUrl: base.text.trim(), apiKey: key.text.trim());
+                        if (!d.mounted) return;
                         ScaffoldMessenger.of(d).showSnackBar(const SnackBar(content: Text('连接成功')));
                       } catch (e) {
+                        if (!d.mounted) return;
                         ScaffoldMessenger.of(d).showSnackBar(SnackBar(content: Text('连接失败: $e')));
+                      } finally {
+                        client.close();
                       }
                     },
                   ),
@@ -258,9 +269,9 @@ class _ProvidersSectionState extends State<ProvidersSection> {
         isDefault: p?.isDefault ?? false,
       );
       if (p == null) {
-        await context.read<AppState>().addProvider(cfg);
+        await appState.addProvider(cfg);
       } else {
-        await context.read<AppState>().updateProvider(cfg);
+        await appState.updateProvider(cfg);
       }
     }
   }
@@ -490,7 +501,7 @@ class _AvatarSectionState extends State<_AvatarSection> {
             if (!context.mounted) return;
             final cropped = await Navigator.push<String>(context,
                 MaterialPageRoute(builder: (_) => AvatarCropScreen(imagePath: path)));
-            if (cropped != null) {
+            if (cropped != null && context.mounted) {
               await context.read<AppState>().updateSettings(s.copyWith(userAvatar: cropped));
             }
           }
@@ -606,7 +617,7 @@ class _ChatSettingsSectionState extends State<_ChatSettingsSection> {
             SwitchListTile(
               dense: true,
               title: const Text('记忆达上限自动压缩'),
-              subtitle: const Text('达上限时压缩最老的记忆，失败保留原文；置顶记忆不受影响'),
+              subtitle: const Text('压缩最早的记忆，失败时保留原文。跳过本次新增、已收藏、已锁定及指定剧情时间的记忆。'),
               value: s.memoryAutoPrune,
               onChanged: (v) => context.read<AppState>().updateSettings(s.copyWith(memoryAutoPrune: v)),
             ),
@@ -970,11 +981,13 @@ class _ManageModelsSheetState extends State<_ManageModelsSheet> {
 
   Future<void> _add() async {
     setState(() => _fetching = true);
+    final client = ApiClient();
     try {
       final fetched =
-          await ApiClient().getModels(baseUrl: widget.provider.baseUrl, apiKey: widget.provider.apiKey);
+          await client.getModels(baseUrl: widget.provider.baseUrl, apiKey: widget.provider.apiKey);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       final picked = await showModelPicker(context, fetched);
-      if (picked != null) {
+      if (mounted && picked != null) {
         for (final m in picked) {
           if (!_models.contains(m)) _models.add(m);
         }
@@ -982,9 +995,11 @@ class _ManageModelsSheetState extends State<_ManageModelsSheet> {
         await _save();
       }
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('获取失败: $e')));
     } finally {
-      setState(() => _fetching = false);
+      client.close();
+      if (mounted) setState(() => _fetching = false);
     }
   }
 

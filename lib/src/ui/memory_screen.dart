@@ -1,5 +1,9 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../models/models.dart';
 import '../state/app_state.dart';
@@ -29,10 +33,22 @@ class MemoryScreen extends StatefulWidget {
 class _MemoryScreenState extends State<MemoryScreen> {
   List<MemoryItem> _items = [];
   bool _busy = false;
+  final _saving = <String>{};
+  final _scroll = ItemScrollController();
+  final _positions = ItemPositionsListener.create();
+  late final StreamSubscription<String> _updates;
+  Set<String> _justSaved = const {};
+  Set<String> _justGenerated = const {};
+  Timer? _favoriteTimer;
+  Timer? _generatedTimer;
+  int _editRevision = 0;
 
   @override
   void initState() {
     super.initState();
+    _updates = context.read<AppState>().memoryUpdates.listen((owner) {
+      if (mounted && owner == widget.characterId) _load();
+    });
     _load();
   }
 
@@ -49,30 +65,127 @@ class _MemoryScreenState extends State<MemoryScreen> {
 
   @override
   void dispose() {
+    _updates.cancel();
+    _favoriteTimer?.cancel();
+    _generatedTimer?.cancel();
     _query.dispose();
     super.dispose();
   }
 
+  void _syncFavorites(AppState state) {
+    final recent = state.recentFavorites(widget.characterId);
+    _favoriteTimer?.cancel();
+    _justSaved = recent?.ids ?? const {};
+    if (recent != null) {
+      _favoriteTimer = Timer(recent.until.difference(DateTime.now()), () {
+        if (mounted) setState(() => _justSaved = const {});
+      });
+    }
+  }
+
   Future<void> _load() async {
     final id = ++_loadId;
+    final revision = _editRevision;
     final state = context.read<AppState>();
-    final items = await state.memoriesFor(widget.characterId);
-    final cache = await state.reviewStamps(widget.characterId);
+    late final List<MemoryItem> items;
+    late final Map<String, String> cache;
+    try {
+      items = await state.memoriesFor(widget.characterId);
+      cache = await state.reviewStamps(widget.characterId);
+    } catch (_) {
+      if (mounted && id == _loadId) _notice('记忆读取失败，请稍后重试');
+      return;
+    }
     if (!mounted || id != _loadId) return;
+    if (revision != _editRevision) return _load();
     final planner = MemoryPlanner(
       widget.characterId,
       _ai(state),
       ReviewMode.smart,
       null,
     );
+    final ids = items.map((m) => m.id).toSet();
     setState(() {
-      _items = items;
-      _cache = cache;
+      _items = items.toList()..sort(_chronological);
+      _cache = Map.of(cache);
       _pending = {
         for (final m in items)
           if (planner.pending(m, cache)) m.id,
       };
-      _selected.removeWhere((id) => !items.any((m) => m.id == id));
+      _selected.retainAll(ids);
+      _syncFavorites(state);
+    });
+    if (!_selecting && ModalRoute.of(context)?.isCurrent == true) {
+      final added = state.takeGenerated(widget.characterId, loaded: ids);
+      if (added.isNotEmpty) _showGenerated(added);
+    }
+  }
+
+  void _showGenerated(Set<String> added) {
+    final hidden = !_visible.any((m) => added.contains(m.id));
+    if (hidden) {
+      final query = _query.value;
+      final range = _range;
+      final filters = Set.of(_filter);
+      FocusScope.of(context).unfocus();
+      _query.clear();
+      _range = null;
+      _filter.clear();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('已清除搜索和筛选以显示新记忆'),
+          action: SnackBarAction(
+            label: '恢复',
+            onPressed: () {
+              if (!mounted || _selecting) return;
+              setState(() {
+                _query.value = query;
+                _search = _search || query.text.isNotEmpty;
+                _range = range;
+                _filter
+                  ..clear()
+                  ..addAll(filters);
+              });
+            },
+          ),
+        ),
+      );
+    }
+    _generatedTimer?.cancel();
+    setState(() => _justGenerated = added);
+    _generatedTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => _justGenerated = const {});
+    });
+    // Resolve against the *displayed* order after layout. A future story date
+    // may put other memories after this batch, even if it was just inserted.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_scroll.isAttached ||
+          _selecting ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          _justGenerated != added) {
+        return;
+      }
+      final index = _visible.indexWhere((m) => added.contains(m.id));
+      if (index < 0) return;
+      if (_positions.itemPositions.value.any(
+        (p) =>
+            p.index == index &&
+            p.itemLeadingEdge >= 0 &&
+            p.itemTrailingEdge <= .9,
+      )) {
+        return;
+      }
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _scroll.jumpTo(index: index, alignment: .15);
+      } else {
+        _scroll.scrollTo(
+          index: index,
+          alignment: .15,
+          duration: const Duration(milliseconds: 380),
+          curve: Curves.easeOutCubic,
+        );
+      }
     });
   }
 
@@ -108,9 +221,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
             );
       if (!mounted) return;
       if (ai.lens.transcript(history).isEmpty) return _notice('还没有对话可生成记忆');
-      if (await state.extractMemory(ai, history, pinned: true)) {
-        if (mounted) await _load();
-      } else {
+      if (!await state.extractMemory(ai, history)) {
         _notice('没有可保存的新记忆，或此记忆正在处理');
       }
     } catch (_) {
@@ -206,7 +317,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
               if (mode != ReviewMode.fast)
                 Text('${ai!.lens.label} · 使用 ${ai.model}'),
               const SizedBox(height: 8),
-              const Text('先在本机备份，确认后写回。置顶和锁定条目受保护，有冲突或时间差异的建议需手动核对。'),
+              const Text('先在本机备份，确认后写回。收藏和锁定条目受保护，有冲突或时间差异的建议需手动核对。'),
               if (scope != null) const Text('仅比较所选条目，不更新全局整理状态。'),
             ],
           ),
@@ -270,9 +381,14 @@ class _MemoryScreenState extends State<MemoryScreen> {
         }
         if (!mounted) return;
         await _load();
-        return _notice(
-          '${stats.processed == 0 && skipped == 0 ? "没有新增或修改" : "没有需要写回的变更"}$warning\n${stats.label}',
-        );
+        final message = stats.failed > 0
+            ? '智能整理有 ${stats.failed} 批未完成，保留原文，请重试'
+            : stats.processed == 0 && skipped == 0
+            ? '没有待整理的新记忆'
+            : skipped > 0 && stats.processed == 0
+            ? '$skipped 条记忆过长，已保留原文且未发送给模型'
+            : '已检查 ${stats.processed} 条，没有发现需要写回的变更';
+        return _notice('$message$warning\n${stats.label}');
       }
       final chosen = await Navigator.push<List<MemoryItem>>(
         context,
@@ -365,28 +481,64 @@ class _MemoryScreenState extends State<MemoryScreen> {
     String action,
   ) async {
     if (_busy || !mounted) return;
+    final old = {for (final m in before) m.id: m};
+    if (old.keys.any(_saving.contains)) return;
+    _saving.addAll(old.keys);
+    final batch = _selecting;
     final state = context.read<AppState>();
-    setState(() => _busy = true);
     try {
-      final ok = await state.editMemories(before, after, action);
+      final saved = await state.saveMemoryEdits(before, after, action);
       if (!mounted) return;
-      if (!ok) _notice('记忆已变化，请重新选择');
-      _finishSelection();
-      await _load();
+      if (saved == null) {
+        _notice('记忆已变化，请重新选择');
+        if (batch) _finishSelection();
+        return await _load();
+      }
+      // Keep the list, toolbar and unrelated buttons in place during local
+      // writes. SQLite invalidates review stamps only for changed rows.
+      final replacements = {for (final m in saved) m.id: m};
+      setState(() {
+        _editRevision++;
+        _items = [
+          for (final m in _items)
+            if (!old.containsKey(m.id) || replacements.containsKey(m.id))
+              replacements[m.id] ?? m,
+        ];
+        if (saved.any((m) => m.time != old[m.id]!.time)) {
+          _items.sort(_chronological);
+        }
+        for (final m in before) {
+          final next = replacements[m.id];
+          if (next != null && mapEquals(m.toMap(), next.toMap())) continue;
+          _cache.remove(m.id);
+          _pending.remove(m.id);
+          if (next != null && !next.protected) _pending.add(m.id);
+        }
+        if (batch) {
+          _selected.clear();
+          _selecting = false;
+        }
+        _syncFavorites(state);
+      });
     } catch (_) {
       _notice('保存失败，请重试');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _saving.removeAll(old.keys);
     }
   }
 
   Future<void> _edit([MemoryItem? m, List<MemoryItem>? merge]) async {
-    if (_busy) return;
+    if (_busy || _saving.contains(m?.id)) return;
     final state = context.read<AppState>();
-    final versions = m == null || merge != null
-        ? <MemoryVersion>[]
-        : await state.memoryHistory(m.id);
-    if (!mounted) return;
+    var versions = <MemoryVersion>[];
+    if (m != null && merge == null) {
+      try {
+        versions = await state.memoryHistory(m.id);
+      } catch (_) {
+        return _notice('读取修改历史失败，请重试');
+      }
+    }
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     final result = await Navigator.push<(MemoryItem, String)>(
       context,
       MaterialPageRoute(
@@ -436,7 +588,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
         final count = rows.where((m) => m.protected).length;
         if (await _confirm(
           '删除 ${rows.length} 条记忆？',
-          '${count > 0 ? "包含 $count 条置顶或锁定记忆。" : ""}将一并清除这些条目的修改历史，删除后无法恢复。',
+          '${count > 0 ? "包含 $count 条收藏或锁定记忆。" : ""}将一并清除这些条目的修改历史，删除后无法恢复。',
           '确认删除',
         )) {
           await _commit(rows, [], '删除');
@@ -444,7 +596,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
         return;
       case '合并':
         if (rows.length < 2) return _notice('请至少选择两条');
-        if (rows.any((m) => m.protected)) return _notice('请先取消相关记忆的置顶或锁定');
+        if (rows.any((m) => m.protected)) return _notice('请先取消相关记忆的收藏或锁定');
         rows.sort((a, b) => a.time.compareTo(b.time));
         final joined = MemoryChange.rewrite(
           rows.toList(),
@@ -467,33 +619,44 @@ class _MemoryScreenState extends State<MemoryScreen> {
           );
         }
         return;
-      default:
+      case '收藏':
+      case '取消收藏':
+      case '锁定':
+      case '取消锁定':
         await _commit(rows, [
           for (final m in rows)
-            action.endsWith('置顶')
-                ? m.copyWith(pinned: action == '置顶')
+            action.endsWith('收藏')
+                ? m.copyWith(pinned: action == '收藏')
                 : m.copyWith(locked: action == '锁定'),
         ], action);
     }
   }
 
+  int _chronological(MemoryItem a, MemoryItem b) {
+    final cmp = a.time.compareTo(b.time);
+    return cmp == 0 ? a.id.compareTo(b.id) : cmp;
+  }
+
   List<MemoryItem> get _visible {
     final q = _query.text.trim().toLowerCase();
     final range = _range;
-    final rows = _items.where((m) {
+    if (q.isEmpty && range == null && _filter.isEmpty) return _items;
+    final end = range == null
+        ? null
+        : DateTime(
+            range.end.year,
+            range.end.month,
+            range.end.day + 1,
+          ).millisecondsSinceEpoch;
+    return _items.where((m) {
       if (q.isNotEmpty && !m.content.toLowerCase().contains(q)) return false;
       if (range != null &&
           (m.time == 0 ||
               m.time < range.start.millisecondsSinceEpoch ||
-              m.time >=
-                  DateTime(
-                    range.end.year,
-                    range.end.month,
-                    range.end.day + 1,
-                  ).millisecondsSinceEpoch)) {
+              m.time >= end!)) {
         return false;
       }
-      if (_filter.contains('置顶') && !m.pinned ||
+      if (_filter.contains('收藏') && !m.pinned ||
           _filter.contains('锁定') && !m.locked ||
           _filter.contains('待核实') && !m.content.contains(conflictTag) ||
           _filter.contains('未整理') && !_pending.contains(m.id)) {
@@ -505,12 +668,6 @@ class _MemoryScreenState extends State<MemoryScreen> {
       }
       return true;
     }).toList();
-    rows.sort((a, b) {
-      if (!_timeline && a.pinned != b.pinned) return a.pinned ? -1 : 1;
-      final cmp = a.time.compareTo(b.time);
-      return cmp == 0 ? a.id.compareTo(b.id) : cmp;
-    });
-    return rows;
   }
 
   Future<void> _filters() async {
@@ -529,7 +686,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
               Wrap(
                 spacing: 8,
                 children: [
-                  for (final name in ['置顶', '锁定', '待核实', '未整理', '手动', 'AI 生成'])
+                  for (final name in ['收藏', '锁定', '待核实', '未整理', '手动', 'AI 生成'])
                     FilterChip(
                       label: Text(name),
                       selected: chosen.contains(name),
@@ -601,17 +758,27 @@ class _MemoryScreenState extends State<MemoryScreen> {
   Widget _tile(MemoryItem m) {
     final selected = _selected.contains(m.id);
     final colors = Theme.of(context).colorScheme;
+    final recent = m.pinned && _justSaved.contains(m.id);
+    final generated = _justGenerated.contains(m.id) && !m.pinned;
     final subtitle = [
-      _when(m.time).replaceFirst(RegExp(r':\d\d$'), ''),
-      m.sourceName,
-      if (m.pinned) '置顶',
+      if (m.pinned) recent ? '刚刚收藏' : '已收藏',
+      if (generated) '刚刚生成',
       if (m.locked) '锁定',
       if (m.content.contains(conflictTag)) '待核实',
+      m.sourceName,
       if (_pending.contains(m.id)) '未整理',
     ].join(' · ');
     return Card(
+      key: ValueKey(m.id),
       margin: const EdgeInsets.symmetric(vertical: 4),
       clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: recent || generated ? colors.primary : Colors.transparent,
+          width: 1.5,
+        ),
+      ),
       color: selected
           ? colors.secondaryContainer
           : m.pinned
@@ -625,11 +792,11 @@ class _MemoryScreenState extends State<MemoryScreen> {
                 onChanged: _busy ? null : (_) => _toggle(m.id),
               )
             : IconButton(
-                tooltip: m.pinned ? '取消置顶' : '置顶',
+                tooltip: m.pinned ? '取消收藏' : '收藏',
                 icon: Icon(m.pinned ? Icons.bookmark : Icons.bookmark_border),
                 onPressed: _busy
                     ? null
-                    : () => _action(m.pinned ? '取消置顶' : '置顶', m),
+                    : () => _action(m.pinned ? '取消收藏' : '收藏', m),
               ),
         title: Text(
           m.content,
@@ -638,12 +805,22 @@ class _MemoryScreenState extends State<MemoryScreen> {
         ),
         subtitle: Padding(
           padding: const EdgeInsets.only(top: 6),
-          child: Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+          child: DefaultTextStyle(
+            style: Theme.of(context).textTheme.bodySmall!
+                .copyWith(color: colors.onSurfaceVariant),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(_when(m.time).replaceFirst(RegExp(r':\d\d$'), '')),
+                Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+              ],
+            ),
+          ),
         ),
         onTap: _busy ? null : () => _selecting ? _toggle(m.id) : _edit(m),
         onLongPress: _busy ? null : () => _toggle(m.id),
         trailing: _selecting
-            ? null
+            ? const SizedBox(width: 48)
             : PopupMenuButton<String>(
                 tooltip: '条目操作',
                 enabled: !_busy,
@@ -761,6 +938,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
                       child: TextField(
                         controller: _query,
                         autofocus: true,
+                        readOnly: _selecting,
                         onChanged: (_) => setState(() {}),
                         decoration: InputDecoration(
                           hintText: '搜索记忆内容',
@@ -769,7 +947,9 @@ class _MemoryScreenState extends State<MemoryScreen> {
                           suffixIcon: IconButton(
                             tooltip: '清空搜索',
                             icon: const Icon(Icons.clear),
-                            onPressed: () => setState(_query.clear),
+                            onPressed: _selecting
+                                ? null
+                                : () => setState(_query.clear),
                           ),
                         ),
                       ),
@@ -779,22 +959,20 @@ class _MemoryScreenState extends State<MemoryScreen> {
                       widget.memoryModeLabel!,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
-                  if (_busy) ...[
-                    const LinearProgressIndicator(),
-                    if (_progress != null)
-                      ListTile(
-                        title: Text(_progress!),
-                        trailing: TextButton(
-                          onPressed: _cancel
-                              ? null
-                              : () => setState(() {
-                                  _cancel = true;
-                                  _progress = '等待正在处理的批次结束…';
-                                }),
-                          child: const Text('取消整理'),
-                        ),
+                  if (_progress != null)
+                    ListTile(
+                      title: Text(_progress!),
+                      trailing: TextButton(
+                        onPressed: _cancel
+                            ? null
+                            : () => setState(() {
+                                _cancel = true;
+                                _progress = '等待正在处理的批次结束…';
+                              }),
+                        child: const Text('取消整理'),
                       ),
-                  ] else if (!_selecting)
+                    )
+                  else
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       child: Row(
@@ -806,7 +984,9 @@ class _MemoryScreenState extends State<MemoryScreen> {
                                   : '共 ${rows.length} 条 · 待整理 ${_pending.length} 条',
                             ),
                           ),
-                          if (filtered)
+                          if (_selecting)
+                            const SizedBox(height: 48)
+                          else if (filtered)
                             TextButton(
                               onPressed: () => setState(() {
                                 _filter.clear();
@@ -817,12 +997,16 @@ class _MemoryScreenState extends State<MemoryScreen> {
                           else
                             TextButton.icon(
                               icon: const Icon(Icons.auto_awesome_outlined),
-                              onPressed: _organize,
+                              onPressed: _busy ? null : _organize,
                               label: const Text('整理'),
                             ),
                         ],
                       ),
                     ),
+                  SizedBox(
+                    height: 3,
+                    child: _busy ? const LinearProgressIndicator() : null,
+                  ),
                   Expanded(
                     child: rows.isEmpty
                         ? Center(
@@ -830,7 +1014,9 @@ class _MemoryScreenState extends State<MemoryScreen> {
                               _items.isEmpty ? '暂无记忆，点击右下角添加' : '没有符合条件的记忆',
                             ),
                           )
-                        : ListView.builder(
+                        : ScrollablePositionedList.builder(
+                            itemScrollController: _scroll,
+                            itemPositionsListener: _positions,
                             padding: const EdgeInsets.fromLTRB(12, 0, 12, 96),
                             itemCount: rows.length,
                             itemBuilder: (_, i) {
@@ -878,7 +1064,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      for (final name in ['整理', '合并', '置顶'])
+                      for (final name in ['整理', '合并', '收藏'])
                         TextButton(
                           onPressed: _selected.isEmpty || _busy
                               ? null
@@ -890,7 +1076,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
                         enabled: _selected.isNotEmpty && !_busy,
                         onSelected: _action,
                         itemBuilder: (_) => [
-                          for (final v in ['取消置顶', '锁定', '取消锁定', '调整时间', '删除'])
+                          for (final v in ['取消收藏', '锁定', '取消锁定', '调整时间', '删除'])
                             PopupMenuItem(value: v, child: Text(v)),
                         ],
                       ),

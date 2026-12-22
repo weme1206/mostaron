@@ -147,6 +147,7 @@ class MemoryPlanner {
     };
     final drafts = <String, MemoryChange>{};
     final failedIds = <String>{};
+    final checkedIds = <String>{};
     var fallback = false;
     if (mode == ReviewMode.deep) {
       final deep = await MemoryReview.prepare(
@@ -264,8 +265,13 @@ class MemoryPlanner {
                     !seenPairs.contains(pair(m.id, id)),
               )
               .toList();
+          // A new or edited memory still needs one model check even if it
+          // already uses first person. Existing stamped singletons remain a
+          // zero-request smart-review fast path.
           final rewrite =
-              !recheck && !_alreadyVoiced(m.content, ai!.lens.whole);
+              !recheck &&
+              (!_alreadyVoiced(m.content, ai!.lens.whole) ||
+                  m.origin == 'ai' && cache[m.id] != stamp(m));
           if (related.isEmpty && !rewrite) continue;
           final group = [m];
           var cost = m.content.length + 80;
@@ -276,6 +282,7 @@ class MemoryPlanner {
             cost += other.content.length + 80;
           }
           if (group.length == 1 && !rewrite) {
+            if (checkedIds.contains(m.id)) continue;
             omitted.add(m.id);
             continue;
           }
@@ -304,6 +311,7 @@ class MemoryPlanner {
             }
             try {
               final proposals = await _request(current, call, recheck, check);
+              checkedIds.addAll(current.map((m) => m.id));
               for (final p in proposals) {
                 final sources = [
                   for (final row in p.sources) ...drafts[row.id]!.sources,

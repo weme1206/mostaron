@@ -443,7 +443,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
               trailing: const Icon(Icons.chevron_right),
               onTap: () async {
                 final r = await showWorldbookPicker(context, initial: _worldbookIds);
-                if (r == null || !mounted) return;
+                if (r == null || !context.mounted) return;
                 if (r.manage) {
                   await Navigator.push(context, MaterialPageRoute(builder: (_) => const WorldbookScreen()));
                   return;
@@ -513,12 +513,11 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                 ),
                 SwitchListTile(
                   dense: true,
-                  title: const Text('记忆达上限自动删除'),
+                  title: const Text('记忆达上限自动压缩'),
                   value: _charMemAutoPrune,
                   onChanged: (v) => setState(() => _changedSettings['memory_auto_prune'] = _charMemAutoPrune = v),
                 ),
-                if (_charMemAutoPrune)
-                  Row(
+                Row(
                     children: [
                       const Text('记忆上限'),
                       Expanded(
@@ -533,22 +532,21 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                       Text('$_charMemLimit'),
                     ],
                   ),
-                if (_charMemAutoPrune)
-                  Row(
-                    children: [
-                      const Text('自动记忆间隔'),
-                      Expanded(
-                        child: Slider(
-                          value: _charAutoEvery.toDouble().clamp(2, 20),
-                          min: 2,
-                          max: 20,
-                          divisions: 18,
-                          onChanged: (v) => setState(() => _changedSettings['auto_memory_every'] = _charAutoEvery = v.round()),
-                        ),
+                Row(
+                  children: [
+                    const Text('自动记忆间隔'),
+                    Expanded(
+                      child: Slider(
+                        value: _charAutoEvery.toDouble().clamp(2, 20),
+                        min: 2,
+                        max: 20,
+                        divisions: 18,
+                        onChanged: (v) => setState(() => _changedSettings['auto_memory_every'] = _charAutoEvery = v.round()),
                       ),
-                      Text('$_charAutoEvery条'),
-                    ],
-                  ),
+                    ),
+                    Text('$_charAutoEvery条'),
+                  ],
+                ),
               ],
             ),
           ),

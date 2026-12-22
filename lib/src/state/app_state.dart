@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import '../data/db.dart';
 import '../models/models.dart';
@@ -307,6 +309,48 @@ class AppState extends ChangeNotifier {
 
   // ---------------- Memory ----------------
   final Set<String> _compressing = {};
+  final _memoryUpdates = StreamController<String>.broadcast();
+  final _generated = <String, Set<String>>{};
+  final _favorites = <String, ({Set<String> ids, DateTime until})>{};
+
+  /// Only update an open memory page for this owner. A chat stays on screen.
+  Stream<String> get memoryUpdates => _memoryUpdates.stream;
+
+  void _memoryChanged(String? owner) {
+    if (owner != null && !_memoryUpdates.isClosed) _memoryUpdates.add(owner);
+  }
+
+  Set<String> takeGenerated(String owner, {Set<String>? loaded}) {
+    final batch = _generated[owner];
+    if (batch == null) return const {};
+    // An earlier read can finish just before the insertion event is delivered.
+    if (loaded != null && !batch.any(loaded.contains)) return const {};
+    _generated.remove(owner);
+    return batch;
+  }
+
+  ({Set<String> ids, DateTime until})? recentFavorites(String owner) {
+    final batch = _favorites[owner];
+    if (batch != null && batch.until.isAfter(DateTime.now())) return batch;
+    _favorites.remove(owner);
+    return null;
+  }
+
+  void _rememberFavorites(String? owner, Set<String> ids) {
+    if (owner == null || ids.isEmpty) return;
+    final now = DateTime.now();
+    _favorites.removeWhere((_, value) => !value.until.isAfter(now));
+    _favorites[owner] = (
+      ids: ids,
+      until: now.add(const Duration(seconds: 30)),
+    );
+  }
+
+  @override
+  void dispose() {
+    _memoryUpdates.close();
+    super.dispose();
+  }
 
   Future<List<MemoryItem>> memoriesFor(String? characterId) =>
       _db.getMemories(characterId);
@@ -361,7 +405,7 @@ class AppState extends ChangeNotifier {
   final Set<String> _reviewing = {};
 
   Future<bool> extractMemory(MemoryAI ai, List<ChatMessage> history,
-      {bool pinned = false, MemoryCall? complete}) async {
+      {MemoryCall? complete}) async {
     final owner = ai.lens.owner;
     if (_reviewing.contains(owner) || !_extracting.add(owner)) return false;
     try {
@@ -370,11 +414,15 @@ class AppState extends ChangeNotifier {
       final text = await ai.lens.extract(history, existing, complete ?? ai.call);
       if (text == null || _reviewing.contains(owner)) return false;
       final saved = await _db.insertExtractedMemory(MemoryItem(
-        id: _uid(), characterId: owner, content: text, pinned: pinned,
+        id: _uid(), characterId: owner, content: text,
         createdAt: DateTime.now().millisecondsSinceEpoch,
       ), revision);
-      if (saved && !pinned) await _scheduleCompression(owner, ai: ai);
-      return saved;
+      if (saved.isEmpty) return false;
+      final ids = saved.toSet();
+      _generated[owner] = ids;
+      _memoryChanged(owner);
+      await _scheduleCompression(owner, ids, ai: ai);
+      return true;
     } finally {
       _extracting.remove(owner);
     }
@@ -449,7 +497,22 @@ class AppState extends ChangeNotifier {
     List<MemoryItem> before,
     List<MemoryItem> after,
     String action,
-  ) => _db.editMemories(before, after, action);
+  ) async => await saveMemoryEdits(before, after, action) != null;
+
+  Future<List<MemoryItem>?> saveMemoryEdits(
+    List<MemoryItem> before,
+    List<MemoryItem> after,
+    String action,
+  ) async {
+    final saved = await _db.saveMemoryEdits(before, after, action);
+    if (saved == null) return null;
+    final old = {for (final m in before) m.id: m};
+    _rememberFavorites(before.first.characterId, {
+      for (final m in saved)
+        if (m.pinned && !old[m.id]!.pinned) m.id,
+    });
+    return saved;
+  }
 
   Future<bool> mergeManually(
     String owner,
@@ -508,20 +571,27 @@ class AppState extends ChangeNotifier {
 
   Future<void> addMemory(MemoryItem m) async {
     await _db.upsertMemory(m);
-    if (!m.protected) await _scheduleCompression(m.characterId);
+    if (m.pinned) _rememberFavorites(m.characterId, {m.id});
+    if (!m.protected) await _scheduleCompression(m.characterId, {m.id});
   }
 
-  Future<void> _scheduleCompression(String? owner, {MemoryAI? ai}) async {
-    final limit = await _memoryLimitFor(owner);
-    if (limit > 0) _maybeCompressMemories(owner, limit, ai: ai);
+  Future<void> _scheduleCompression(String? owner, Set<String> justAdded, {MemoryAI? ai}) async {
+    try {
+      final limit = await _memoryLimitFor(owner);
+      if (limit > 0) {
+        unawaited(_maybeCompressMemories(owner, limit, justAdded, ai: ai));
+      }
+    } catch (_) {
+      // A failed settings lookup cannot undo an already committed insertion.
+    }
   }
 
   /// 记忆压缩（用户设定）：
   ///   compressCount = floor(非置顶记忆数 × 压缩数量比)
   ///   keepCount     = floor(compressCount × (1 − 压缩比例))
-  ///   keepCount == 0 → 直接删除这批记忆
-  /// 置顶、锁定及指定剧情时间的记忆不参与自动压缩。
-  Future<void> _maybeCompressMemories(String? ownerId, int limit, {MemoryAI? ai}) async {
+  /// 仅在压缩比例明确为 100% 时直接删除旧记忆。
+  /// 本次新增、收藏、锁定及指定剧情时间的记忆不参与自动压缩。
+  Future<void> _maybeCompressMemories(String? ownerId, int limit, Set<String> justAdded, {MemoryAI? ai}) async {
     final key = ownerId ?? '__global__';
     if (_compressing.contains(key) || _reviewing.contains(key)) return;
     _compressing.add(key);
@@ -533,12 +603,18 @@ class AppState extends ChangeNotifier {
       final countRatio = settings.memoryCompressCountRatio.clamp(0.1, 1.0);
       final keepRatio = settings.memoryCompressKeepRatio.clamp(0.1, 1.0);
 
-      final compressCount = (nonPinned.length * countRatio).floor();
-      if (compressCount < 1) return;
-      final targets = nonPinned.take(compressCount).toList(); // 最老的
+      // Even at 100%, give the user a chance to read and save this batch.
+      final targets = nonPinned
+          .where((m) => !justAdded.contains(m.id))
+          .take((nonPinned.length * countRatio).floor())
+          .toList();
+      final compressCount = targets.length;
+      if (compressCount == 0) return;
       // 只有显式选择 100% 时才允许直接清理。取整不能把一次压缩变成删除。
       if (keepRatio == 1) {
-        if (!_reviewing.contains(key)) await _db.compressMemoryRows(ownerId, targets, []);
+        if (!_reviewing.contains(key) && await _db.compressMemoryRows(ownerId, targets, [])) {
+          _memoryChanged(ownerId);
+        }
         return;
       }
       if (targets.length < 2 || ownerId == null) return;
@@ -558,7 +634,9 @@ class AppState extends ChangeNotifier {
         id: '${_uid()}_s$i', characterId: ownerId, content: text.trim(),
         createdAt: targets.last.createdAt, kind: 'summary', origin:'summary', updatedAt:DateTime.now().millisecondsSinceEpoch, summaryOf: ids,
       )];
-      await _db.compressMemoryRows(ownerId, targets, items);
+      if (await _db.compressMemoryRows(ownerId, targets, items)) {
+        _memoryChanged(ownerId);
+      }
     } catch (_) {
       // 压缩失败保持原样
     } finally {
@@ -598,7 +676,7 @@ class AppState extends ChangeNotifier {
     final mems = await _db.getMemories(characterId);
     for (final m in mems) {
       if (m.id == id) {
-        await _db.upsertMemory(m.copyWith(pinned: !m.pinned));
+        await editMemories([m], [m.copyWith(pinned: !m.pinned)], m.pinned ? '取消收藏' : '收藏');
         break;
       }
     }

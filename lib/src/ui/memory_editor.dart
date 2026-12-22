@@ -133,7 +133,7 @@ class _MemoryEditorState extends State<_MemoryEditor> {
               final diff = [
                 if (m.content != _text.text) '内容',
                 if (event != m.eventAt) '时间',
-                if (pinned != m.pinned) '置顶',
+                if (pinned != m.pinned) '收藏',
                 if (locked != m.locked) '锁定',
               ];
               return Card(
@@ -146,12 +146,12 @@ class _MemoryEditorState extends State<_MemoryEditor> {
                   expandedCrossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '当前 · ${_when(shown)}${pinned ? " · 置顶" : ""}${locked ? " · 锁定" : ""}',
+                      '当前 · ${_when(shown)}${pinned ? " · 收藏" : ""}${locked ? " · 锁定" : ""}',
                     ),
                     SelectableText(_text.text),
                     const Divider(),
                     Text(
-                      '历史 · ${_when(m.time)}${m.pinned ? " · 置顶" : ""}${m.locked ? " · 锁定" : ""}',
+                      '历史 · ${_when(m.time)}${m.pinned ? " · 收藏" : ""}${m.locked ? " · 锁定" : ""}',
                     ),
                     SelectableText(m.content),
                     Align(
@@ -274,7 +274,7 @@ class _MemoryEditorState extends State<_MemoryEditor> {
                 const Divider(),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('置顶'),
+                  title: const Text('收藏'),
                   subtitle: const Text('写入 AGENTS.md，长期加入对话提示'),
                   value: pinned,
                   onChanged: (v) => setState(() => pinned = v),

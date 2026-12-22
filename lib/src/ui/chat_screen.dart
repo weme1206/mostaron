@@ -48,7 +48,6 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 消息窗口，**最新在前**（_messages[0] = 最新）。配合 reverse 列表，最新在底部。
   List<ChatMessage> _messages = [];
   List<WorldbookEntry> _worldbook = [];
-  List<MemoryItem> _memories = [];
   final TextEditingController _input = TextEditingController();
 
   // 索引锚定列表：按"第几条"定位，不依赖像素高度
@@ -165,7 +164,6 @@ class _ChatScreenState extends State<ChatScreen> {
         : (await state.worldbookFor(null))
             .where((e) => c.worldbookIds.contains(e.id))
             .toList();
-    final memories = await state.memoriesFor(widget.characterId);
 
     var total = await state.countMessagesForSession(session.id);
     if (total == 0 && c != null && c.greeting.trim().isNotEmpty) {
@@ -222,7 +220,6 @@ class _ChatScreenState extends State<ChatScreen> {
       _total = total;
       _windowStart = start;
       _worldbook = worldbook;
-      _memories = memories;
       // 本地索引：必须按**实际返回条数**算（limit 可能被 total 截断），
       // 否则会差一条、跳到相邻的另一条搜索结果
       _searchReturnIndex = localTarget < 0 ? -1 : msgs.length - 1 - localTarget;
@@ -469,17 +466,27 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  Future<void> _runStreamReply(
-      AppState state, Character character, ProviderConfig provider, {ChatMessage? replacing}) async {
-    final history = PromptBuilder.conversationHistory(_messages, beforeId: replacing?.id);
-    final payload = PromptBuilder.buildMessages(
+  // The memory page, synced groups and background compression may all have
+  // changed this character's memories since the chat was opened.
+  Future<List<Map<String, dynamic>>> _replyPayload(
+    AppState state, Character character, List<ChatMessage> history,
+  ) async {
+    final eff = resolveCharacter(state.settings, character);
+    return PromptBuilder.buildMessages(
       character: character,
-      eff: resolveCharacter(state.settings, character),
+      eff: eff,
       worldbook: _worldbook,
-      memories: _memories,
+      memories: eff.memoryEnabled ? await state.memoriesFor(character.id) : const [],
       history: history,
       extraPrompt: state.settings.systemPromptExtra,
     );
+  }
+
+  Future<void> _runStreamReply(
+      AppState state, Character character, ProviderConfig provider, {ChatMessage? replacing}) async {
+    final history = PromptBuilder.conversationHistory(_messages, beforeId: replacing?.id);
+    final payload = await _replyPayload(state, character, history);
+    if (!mounted) return;
     // 最后一条用户消息：把图片直接发给多模态模型 / 读取文本文件内容（在下面统一处理）
     final lastUserIdx = payload.lastIndexWhere((e) => e['role'] == 'user');
     final id = DateTime.now().microsecondsSinceEpoch.toString();
@@ -674,7 +681,7 @@ class _ChatScreenState extends State<ChatScreen> {
     // 先复位流式状态（解锁输入）再做自动记忆，避免长耗时阻塞发送
     _endStreaming();
     if (mounted && errText == null && buf.toString().trim().isNotEmpty) {
-      await _autoMemory(state);
+      unawaited(_autoMemory(state));
     }
   }
 
@@ -686,19 +693,17 @@ class _ChatScreenState extends State<ChatScreen> {
     final every = eff.autoMemoryEvery;
     if (every <= 0 || !eff.memoryEnabled) return;
     // 用"角色已回复的条数"作为计数（查库，不受窗口加载影响），避免奇偶错位
-    final turns = _session == null ? 0 : await state.countAssistantForSession(_session!.id);
-    if (turns == 0 || turns % every != 0) return;
     final c = _character;
-    if (c == null) return;
+    final session = _session;
+    if (c == null || session == null) return;
     try {
+      final turns = await state.countAssistantForSession(session.id);
+      if (!mounted || turns == 0 || turns % every != 0) return;
       final ai = state.memoryAI(c.id);
       if (ai == null) return;
       final history = _messages.where((m) => m.role == 'assistant' || m.role == 'user')
           .take((every * 2 + 2).clamp(8, 100)).toList().reversed.toList();
-      if (await state.extractMemory(ai, history)) {
-        final ms = await state.memoriesFor(c.id);
-        if (mounted) setState(() => _memories = ms);
-      }
+      await state.extractMemory(ai, history);
     } catch (_) {
       // 保留原有记忆，自动提炼失败不打断聊天。
     }
@@ -733,6 +738,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (idx < 0) return;
     await state.deleteMessagesFrom(_session!.id, null, m.createdAt,
         memoryOwners: [widget.characterId]);
+    if (!mounted) return;
     setState(() {
       // 删除这条及其之后的（更新的）消息；最新在前 → 保留比它更老的部分
       final keep = idx + 1;
@@ -791,18 +797,6 @@ class _ChatScreenState extends State<ChatScreen> {
         .toList()
         .reversed
         .toList();
-    final payload = PromptBuilder.buildMessages(
-      character: character,
-      eff: resolveCharacter(state.settings, character),
-      worldbook: _worldbook,
-      memories: _memories,
-      history: history,
-      extraPrompt: state.settings.systemPromptExtra,
-    );
-    payload.add({
-      'role': 'user',
-      'content': '请接着你上一句话继续说下去，自然续写，不要重复。',
-    });
     final id = DateTime.now().microsecondsSinceEpoch.toString();
     setState(() {
       _streaming = true;
@@ -811,9 +805,16 @@ class _ChatScreenState extends State<ChatScreen> {
     });
     _jumpToBottom(force: true);
     final seq = ++_streamSeq;
+    final client = ApiClient();
     try {
+      final payload = await _replyPayload(state, character, history);
+      if (!mounted) return;
+      payload.add({
+        'role': 'user',
+        'content': '请接着你上一句话继续说下去，自然续写，不要重复。',
+      });
       try {
-        await for (final delta in ApiClient()
+        await for (final delta in client
             .streamChat(
               baseUrl: provider.baseUrl,
               apiKey: provider.apiKey,
@@ -835,6 +836,7 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       } on ApiException catch (e) {
         if (mounted) _toast('续写失败：${e.message}');
+        return;
       }
       if (!mounted || (_streamText.trim().isEmpty && _streamReasoning.trim().isEmpty)) return;
       final asst = ChatMessage(
@@ -854,7 +856,9 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     } catch (e) {
       if (mounted && seq == _streamSeq) _toast('续写失败：$e');
+      return;
     } finally {
+      client.close();
       if (seq == _streamSeq) _endStreaming();
     }
     await _autoMemory(state);
@@ -1320,8 +1324,6 @@ class _ChatScreenState extends State<ChatScreen> {
         break;
       case 'memory':
         await Navigator.push(context, MaterialPageRoute(builder: (_) => MemoryScreen(characterId: character.id)));
-        final ms = await state.memoriesFor(character.id);
-        if (mounted) setState(() => _memories = ms);
         break;
       case 'search':
         await Navigator.push(
@@ -1787,6 +1789,12 @@ class _ModelSwitchSheetState extends State<_ModelSwitchSheet> {
     }
   }
 
+  @override
+  void dispose() {
+    _modelCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _fetchModels() async {
     final p = _selectedProvider;
     if (p == null || p.apiKey.isEmpty) {
@@ -1794,13 +1802,17 @@ class _ModelSwitchSheetState extends State<_ModelSwitchSheet> {
       return;
     }
     setState(() => _fetching = true);
+    final client = ApiClient();
     try {
-      final models = await ApiClient().getModels(baseUrl: p.baseUrl, apiKey: p.apiKey);
+      final models = await client.getModels(baseUrl: p.baseUrl, apiKey: p.apiKey);
+      if (!mounted || _selectedProvider != p) return;
       setState(() => _models = models);
     } catch (e) {
+      if (!mounted || _selectedProvider != p) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('获取失败: $e')));
     } finally {
-      setState(() => _fetching = false);
+      client.close();
+      if (mounted) setState(() => _fetching = false);
     }
   }
 
@@ -1811,8 +1823,8 @@ class _ModelSwitchSheetState extends State<_ModelSwitchSheet> {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(16),
+    return SingleChildScrollView(
+      padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + MediaQuery.viewInsetsOf(context).bottom),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,

@@ -21,6 +21,7 @@ class _WorldbookScreenState extends State<WorldbookScreen> {
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
     final state = context.read<AppState>();
     final e = await state.worldbookFor(widget.ownerId);
     if (mounted) setState(() => _entries = e);
@@ -70,7 +71,7 @@ class _WorldbookScreenState extends State<WorldbookScreen> {
         ),
       ),
     );
-    if (result == true) {
+    if (result == true && mounted) {
       final state = context.read<AppState>();
       final w = WorldbookEntry(
         id: entry?.id ?? DateTime.now().microsecondsSinceEpoch.toString(),

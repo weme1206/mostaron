@@ -84,7 +84,7 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
     final r = await FilePicker.platform.pickFiles(type: FileType.image, compressionQuality: 0);
     if (r != null && r.files.isNotEmpty) {
       final path = r.files.first.path ?? '';
-      if (path.isEmpty) return;
+      if (path.isEmpty || !mounted) return;
       final cropped = await Navigator.push<String>(
           context, MaterialPageRoute(builder: (_) => AvatarCropScreen(imagePath: path)));
       if (cropped != null && mounted) setState(() => _avatar = cropped);
@@ -404,7 +404,7 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
               trailing: const Icon(Icons.chevron_right),
               onTap: () async {
                 final r = await showWorldbookPicker(context, initial: _worldbookIds);
-                if (r == null || !mounted) return;
+                if (r == null || !context.mounted) return;
                 if (r.manage) {
                   await Navigator.push(context, MaterialPageRoute(builder: (_) => const WorldbookScreen()));
                   return;

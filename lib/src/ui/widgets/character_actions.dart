@@ -123,6 +123,7 @@ Future<void> showCharacterMenu(BuildContext context, Character character) async 
 Future<void> _exportCharacterCard(BuildContext context, AppState state, Character c) async {
   try {
     final gwb = await state.worldbookFor(null);
+    if (!context.mounted) return;
     final selected = gwb.where((e) => c.worldbookIds.contains(e.id)).toList();
     final fmt = await showDialog<String>(
       context: context,

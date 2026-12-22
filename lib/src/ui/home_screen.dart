@@ -104,6 +104,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _toast('无法读取文件');
       return;
     }
+    if (!context.mounted) return;
     final state = context.read<AppState>();
     // 判断是否为图片角色卡（PNG/WebP），是则持久化为头像
     final isImage = bytes.length >= 8 &&
@@ -222,7 +223,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       Navigator.push(context, MaterialPageRoute(builder: (_) => const CharacterEditorScreen()));
                     } else if (v == 'group') {
                       final mode = await _pickGroupMemoryMode(context);
-                      if (mode != null && context.mounted) {
+                      if (mode != null && mounted) {
                         Navigator.push(context, MaterialPageRoute(builder: (_) => GroupCreateScreen(initialMemoryMode: mode)));
                       }
                     } else if (v == 'importCard') {

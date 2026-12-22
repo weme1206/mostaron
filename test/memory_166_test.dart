@@ -236,7 +236,7 @@ void main() {
         row('a', '第一件事\n第二件事\n第一件事。'),
         db.memoryDataRevision,
       ),
-      isTrue,
+      ['a', 'a_1'],
     );
     final rows = await db.getMemories('c');
     expect(rows.length, 2);

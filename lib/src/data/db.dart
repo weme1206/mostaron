@@ -1075,8 +1075,16 @@ class AppDatabase {
     List<MemoryItem> before,
     List<MemoryItem> after,
     String action,
+  ) async => await saveMemoryEdits(before, after, action) != null;
+
+  /// Return the exact committed versions for subsequent edits without reloading
+  /// the whole list. Null means that validation or the stale-write check failed.
+  Future<List<MemoryItem>?> saveMemoryEdits(
+    List<MemoryItem> before,
+    List<MemoryItem> after,
+    String action,
   ) async {
-    if (before.isEmpty) return false;
+    if (before.isEmpty) return null;
     final owner = before.first.characterId;
     final ids = before.map((m) => m.id).toSet();
     if (ids.length != before.length ||
@@ -1087,13 +1095,15 @@ class AppDatabase {
               m.characterId != owner ||
               m.content.trim().isEmpty,
         )) {
-      return false;
+      return null;
     }
-    final ok = await (await db).transaction((txn) async {
-      final current = {
-        for (final m in await _readMemories(txn, owner)) m.id: m,
-      };
-      if (before.any((m) => !_sameMemory(m, current[m.id]))) return false;
+    final result = await (await db).transaction<List<MemoryItem>?>((txn) async {
+      final rows = before.length == 1
+          ? (await txn.query('memories', where: 'id=?', whereArgs: [before.single.id]))
+              .map(MemoryItem.fromMap)
+          : await _readMemories(txn, owner);
+      final current = {for (final m in rows) m.id: m};
+      if (before.any((m) => !_sameMemory(m, current[m.id]))) return null;
       final now = DateTime.now().millisecondsSinceEpoch;
       final saved = [
         for (final m in after)
@@ -1103,10 +1113,10 @@ class AppDatabase {
       if (after.length < before.length && owner != null) {
         await _forgetBackups(txn, owner, ids);
       }
-      return true;
+      return saved;
     });
-    if (ok && after.isEmpty) _memoryDataRevision++;
-    return ok;
+    if (result != null && after.length < before.length) _memoryDataRevision++;
+    return result;
   }
 
   Future<void> _forgetBackups(
@@ -1154,28 +1164,29 @@ class AppDatabase {
     });
   }
 
-  Future<bool> insertExtractedMemory(MemoryItem item, int dataRevision) async {
+  /// Return only the IDs actually inserted, in generation order.
+  Future<List<String>> insertExtractedMemory(MemoryItem item, int dataRevision) async {
     final d = await db;
-    return d.transaction((txn) async {
-      if (dataRevision != _memoryDataRevision) return false;
+    return d.transaction<List<String>>((txn) async {
+      if (dataRevision != _memoryDataRevision) return const [];
       final existing = await _readMemories(txn, item.characterId);
       final known = existing
           .expand((m) => [m.content, ...m.content.split('\n')])
           .map(memoryKey)
           .toSet();
-      var count = 0;
+      final inserted = <String>[];
       for (final text in item.content.split('\n').map((s) => s.trim())) {
         if (text.isEmpty || !known.add(memoryKey(text))) continue;
         final fact = item.copyWith(
-          id: count == 0 ? item.id : '${item.id}_$count',
+          id: inserted.isEmpty ? item.id : '${item.id}_${inserted.length}',
           content: text,
+          pinned: false,
           origin: 'ai',
         );
         await txn.insert('memories', fact.toMap());
-        count++;
+        inserted.add(fact.id);
       }
-      if (count == 0) return false;
-      return true;
+      return inserted;
     });
   }
 

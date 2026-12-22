@@ -632,6 +632,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     final owners =
         _members.values.map((c) => state.groupMemoryOwner(g, c)).toSet().toList();
     await state.deleteMessagesFrom(null, g.id, m.createdAt, memoryOwners: owners);
+    if (!mounted) return;
     setState(() {
       // 删除该条及其后（更新）的消息；最新在前 → 保留比它更老的部分
       final keep = idx + 1;
@@ -1408,7 +1409,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                 );
               } else if (v == 'worldbook') {
                 final r = await showWorldbookPicker(context, initial: g.worldbookIds);
-                if (r == null || !mounted) return;
+                if (r == null || !context.mounted) return;
                 if (r.manage) {
                   await Navigator.push(context, MaterialPageRoute(builder: (_) => const WorldbookScreen()));
                   return;
@@ -1903,20 +1904,24 @@ class _GroupModelSheetState extends State<_GroupModelSheet> {
       return;
     }
     setState(() => _fetching = true);
+    final client = ApiClient();
     try {
-      final ms = await ApiClient().getModels(baseUrl: p.baseUrl, apiKey: p.apiKey);
+      final ms = await client.getModels(baseUrl: p.baseUrl, apiKey: p.apiKey);
+      if (!mounted || _selected != p) return;
       setState(() => _models = ms);
     } catch (e) {
+      if (!mounted || _selected != p) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('获取失败: $e')));
     } finally {
-      setState(() => _fetching = false);
+      client.close();
+      if (mounted) setState(() => _fetching = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.all(16),
+    return SingleChildScrollView(
+      padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + MediaQuery.viewInsetsOf(context).bottom),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1973,7 +1978,7 @@ class _GroupModelSheetState extends State<_GroupModelSheet> {
             child: FilledButton(
               onPressed: () async {
                 await widget.onPick(_pid ?? '', _model.text.trim());
-                if (mounted) Navigator.pop(context);
+                if (context.mounted) Navigator.pop(context);
               },
               child: const Text('确定'),
             ),
